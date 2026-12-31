@@ -67,6 +67,7 @@ struct App
     GtkWidget *tvRegistro = nullptr;
 
     std::string carpetaDestino;
+    uint64_t guidSeleccionado = 0;   // GUID de la cámara encontrada (0 = primera)
     int formatoSeleccionado = 0;      // 0 Automático, 1 DV/Digital8, 2 HDV
     std::shared_ptr<std::atomic<bool>> vistaPendiente;
     std::string ultimoRegistro;
@@ -211,6 +212,19 @@ static void establecerEstadoUI(const std::string &texto, const char *clase)
     cambiarColorEstado(g_app->lblEstado, clase);
 }
 
+static bool confirmar(const char *titulo, const std::string &mensaje)
+{
+    GtkWidget *d = gtk_message_dialog_new(GTK_WINDOW(g_app->ventana), GTK_DIALOG_MODAL,
+                                           GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE, "%s", titulo);
+    gtk_window_set_title(GTK_WINDOW(d), "TapePreserve");
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(d), "%s", mensaje.c_str());
+    gtk_dialog_add_button(GTK_DIALOG(d), "Cancelar", GTK_RESPONSE_CANCEL);
+    gtk_dialog_add_button(GTK_DIALOG(d), "Continuar", GTK_RESPONSE_ACCEPT);
+    const int resp = gtk_dialog_run(GTK_DIALOG(d));
+    gtk_widget_destroy(d);
+    return resp == GTK_RESPONSE_ACCEPT;
+}
+
 // ---------------------------------------------------------------------------
 // Vista previa: fotograma RGBA recibido en un hilo de ffmpeg
 // ---------------------------------------------------------------------------
@@ -283,6 +297,7 @@ static gboolean aplicarInfoIdle(gpointer p)
 
     if (!r->ok)
     {
+        g_app->guidSeleccionado = 0;
         ponerTexto(g_app->lblCamara, "Sin cámara");
         ponerTexto(g_app->lblFabricante, "Conecta la cámara FireWire y enciéndela en modo VTR/PLAY");
         ponerTexto(g_app->lblFormatoCam, "Formato: —");
@@ -294,11 +309,15 @@ static gboolean aplicarInfoIdle(gpointer p)
     }
 
     const tp::InfoDispositivo &info = r->info;
+    g_app->guidSeleccionado = info.guid;
     ponerTexto(g_app->lblCamara, info.nombre);
     {
-        char b[160];
-        snprintf(b, sizeof(b), "%s · 0x%016llX", info.fabricante.c_str(), (unsigned long long)info.guid);
-        ponerTexto(g_app->lblFabricante, b);
+        std::string linea = info.fabricante;
+        if (!info.ruta_dispositivo.empty()) linea += " · " + info.ruta_dispositivo;
+        char b[96];
+        snprintf(b, sizeof(b), " · 0x%016llX", (unsigned long long)info.guid);
+        linea += b;
+        ponerTexto(g_app->lblFabricante, linea);
     }
     if (info.formato_actual == tp::FORMATO_DV)
     {
@@ -386,7 +405,7 @@ static void onTransporte(GtkButton *b, gpointer datos)
     if (tag < 0 || tag > 5) return;
 
     std::string err;
-    if (g_motor->comando_transporte(comandos[tag], 0, &err))
+    if (g_motor->comando_transporte(comandos[tag], g_app->guidSeleccionado, &err))
     {
         std::string msg = std::string("Comando «") + nombres[tag] + "» enviado.";
         establecerEstadoUI(msg, "atenuado");
@@ -540,6 +559,28 @@ static void onCapturar(GtkButton *, gpointer)
     while (!etiqueta.empty() && (etiqueta.back() == ' ' || etiqueta.back() == '\t')) etiqueta.pop_back();
     if (etiqueta.empty()) etiqueta = "Cinta";
 
+    // Aviso previo de espacio libre antes de empezar.
+    {
+        unsigned long long libre = 0;
+        if (tp::libreEnRuta(g_app->carpetaDestino, &libre, nullptr))
+        {
+            if (libre < (unsigned long long)(1024ULL * 1024 * 1024))
+            {
+                mostrarAlerta("Sin espacio suficiente",
+                               "Solo hay " + tp::humanSize(libre) + " libres en la carpeta de destino. Se necesita al menos 1 GB.");
+                return;
+            }
+            if (libre < (unsigned long long)(15ULL * 1024 * 1024 * 1024))
+            {
+                char b[300];
+                snprintf(b, sizeof(b),
+                         "Quedan %.1f GB libres en el destino.\n\nUn minuto de DV ocupa unos 216 MB y un minuto de HDV a 25 Mbps unos 187 MB.\n¿Continuar de todos modos?",
+                         (double)libre / (1024.0 * 1024.0 * 1024.0));
+                if (!confirmar("Poco espacio libre", b)) return;
+            }
+        }
+    }
+
     std::string errDir;
     if (!tp::crearDirectorios(g_app->carpetaDestino, &errDir))
     {
@@ -548,8 +589,8 @@ static void onCapturar(GtkButton *, gpointer)
     }
 
     tp::OpcionesMotor op;
-    op.guid = 0;
-    op.puerto_firewire = 0;
+    op.guid = g_app->guidSeleccionado;
+    op.puerto_firewire = -1;   // detectar la cámara en cualquier /dev/fw*
     op.formato = (tp::Formato)g_app->formatoSeleccionado;
     op.etiqueta = etiqueta;
     op.destino = g_app->carpetaDestino;
@@ -621,7 +662,7 @@ static gboolean timerUI(gpointer)
     ponerTexto(g_app->lblTamano, tp::humanSize(e.bytes));
     ponerTexto(g_app->lblLibre, e.libre_ok ? tp::humanSize(e.libre_bytes) : "—");
     {
-        unsigned long long errs = (e.formato == tp::FORMATO_HDV) ? e.cc_errors : (e.dropped + e.wrong_mode);
+        unsigned long long errs = e.cc_errors + e.dropped + e.wrong_mode;
         char b[32];
         snprintf(b, sizeof(b), "%llu", errs);
         ponerTexto(g_app->lblErrores, b);

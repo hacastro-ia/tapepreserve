@@ -1,80 +1,125 @@
 # TapePreserve para Linux Mint
 
 Portación de TapePreserve a **Linux Mint** (base Ubuntu/Debian, x86_64) usando
-las herramientas nativas de FireWire de Linux:
+herramientas nativas de Linux:
 
-- **libraw1394** + **libiec61883** para recibir el flujo isócrono bruto:
-  - DV / Digital8 → `iec61883_dv_fb_*` → fotogramas DIF completos (`.dv`)
-  - HDV → `iec61883_mpeg2_recv_*` → MPEG-2 Transport Stream de 188 bytes (`.m2t`)
-- **libavc1394** / **rom1394** para descubrir la cámara y enviar los comandos
-  AV/C de transporte (play, stop, pausa, rebobinar, adelantar, atrás).
-- **GTK 3** para la interfaz gráfica, en español, con el mismo diseño oscuro y
-  simplificado que en macOS.
+- **dvgrab** para la captura (obligatorio): `-format raw` para DV/Digital8 y
+  `-format hdv` para HDV.
+- **libraw1394 / rom1394** para detectar la cámara en cualquier `/dev/fw*`
+  (no se asume `/dev/fw1`) y **libavc1394** para los controles de transporte
+  cuando no se está capturando.
+- **GTK 3** para la interfaz en español, con el diseño oscuro y simplificado de
+  Video Lab / FAULT.
 - **ffmpeg** (opcional) para la vista previa en vivo, en un proceso aparte.
 
-El maestro, las escenas y el informe se generan con el mismo núcleo C++14 que en
-macOS (`src/nucleo/comun.*`, `divisor.*`, `informe.*`, `dvmeta.*`).
+El maestro, las escenas y el informe usan el mismo núcleo C++14 que en macOS
+(`src/nucleo/comun.*`, `divisor.*`, `informe.*`, `dvmeta.*`).
 
 ---
 
-## 1. Requisitos
+## Estado por etapas
 
-- Linux Mint (probado pensando en Mint 19/20/21/22, x86_64) con FireWire OHCI
-  (`firewire-ohci`) y el dispositivo `/dev/fw0`.
-- Paquetes de desarrollo:
+La portación sigue el orden pedido: captura, división de escenas, controles y
+vista previa, y por último diseño.
+
+1. **Etapa 1 — Captura con dvgrab (implementada, pendiente de probar en tu Mint):**
+   detección de cámara en todos los `/dev/fw*`, captura con dvgrab en modo
+   interactivo, maestro único `.dv`/`.m2t`, estadísticas en vivo leyendo el
+   maestro en crecimiento, vista previa opcional desde ese mismo archivo,
+   aviso previo de espacio libre, informe y script de permisos udev.
+2. **Etapa 2 — División de escenas (pendiente de pulir):** renombrar escenas
+   como `<Etiqueta>_escena-001_<AAAA-MM-DD_HH-MM-SS>.<dv|m2t>`, `SHA256SUMS.txt`
+   y ajustes del informe.
+3. **Etapa 3 — Controles y vista previa (pendiente de pulir):** controles por
+   teclas de dvgrab durante la captura y vista previa final con ffmpeg.
+4. **Etapa 4 — Diseño e instalador (pendiente de pulir):** acabado visual GTK
+   final, `.deb`, acceso directo y guía de permisos.
+
+---
+
+## 1. Requisitos y paquetes
 
 ```sh
 sudo apt update
 sudo apt install build-essential pkg-config \
-                 libgtk-3-dev libraw1394-dev libiec61883-dev libavc1394-dev \
-                 ffmpeg git
+                 libgtk-3-dev libraw1394-dev libavc1394-dev \
+                 dvgrab ffmpeg git
 ```
 
-- Cámara/grabadora MiniDV, Digital8 o HDV encendida, en modo **VTR/PLAY** y con
-  el cable FireWire conectado.
-- Espacio en disco: ≈ 13 GB por hora de DV y ≈ 11,25 GB por hora de HDV a
-  25 Mbit/s. Evita FAT32.
-- La vista previa necesita `ffmpeg` (se instala arriba); si no está, la captura
-  funciona igual.
+- `dvgrab` es imprescindible para capturar.
+- `ffmpeg` es opcional: sin él se captura igual, solo no hay vista previa.
+- En Linux Mint, el FireWire se expone como `/dev/fw0`, `/dev/fw1`, etc. La
+  aplicación detecta en qué puerto está la cámara y pasa a dvgrab la opción
+  `-card <número>` correspondiente.
 
-### Comprobar FireWire y permisos
+### Comprobar la cámara y el FireWire
 
 ```sh
 ls -l /dev/fw*
 lsmod | grep firewire
 groups
+dvgrab -v
+dvgrab --help | head -40
 ```
 
-Debe existir `/dev/fw0`. Si no existe:
+Debe existir al menos un `/dev/fw*`. Si no aparece:
 
 ```sh
 sudo modprobe firewire-ohci
 ls -l /dev/fw*
 ```
 
-Si `/dev/fw0` pertenece a `root:video` (habitual) y tu usuario no está en
-`video`:
+---
+
+## 2. Permisos limitados para /dev/fw* (la app nunca corre como root)
+
+La aplicación **no se ejecuta como root**, no usa setuid y no pide contraseña.
+Solo necesita poder abrir el nodo del FireWire (por ejemplo `/dev/fw1`).
+
+El script `herramientas/configurar_firewire.sh` hace **solamente** esto:
+
+1. Crea `/etc/udev/rules.d/60-tapepreserve-firewire.rules` con:
+
+   ```text
+   SUBSYSTEM=="firewire", GROUP="video", MODE="0660"
+   ```
+
+2. Añade tu usuario al grupo `video`.
+3. Recarga las reglas de udev.
+
+No toca otros dispositivos ni cambia permisos de la aplicación. Se ejecuta solo
+cuando tú lo decides, con `sudo`, y solo para esos cambios:
 
 ```sh
+sudo bash herramientas/configurar_firewire.sh
+```
+
+El script pide confirmación; si prefieres que no pregunte:
+
+```sh
+sudo bash herramientas/configurar_firewire.sh --yes
+```
+
+Después **cierra sesión y vuelve a entrar** (o reinicia) para que tu usuario tenga
+el grupo `video`. Comprueba con:
+
+```sh
+id
+ls -l /dev/fw*
+```
+
+Si no quieres ejecutar el script, puedes hacerlo a mano:
+
+```sh
+echo 'SUBSYSTEM=="firewire", GROUP="video", MODE="0660"' | sudo tee /etc/udev/rules.d/60-tapepreserve-firewire.rules
 sudo usermod -aG video "$USER"
-# cierra sesión y vuelve a entrar (o reinicia) para que surta efecto
-```
-
-También puedes crear una regla udev si tu distribución no da permisos al grupo
-`video`:
-
-```sh
-echo 'KERNEL=="fw*", GROUP="video", MODE="0660"' | sudo tee /etc/udev/rules.d/60-firewire.rules
 sudo udevadm control --reload-rules
-sudo udevadm trigger
+sudo udevadm trigger --subsystem-match=firewire
 ```
-
-Cierra cualquier otro programa que esté usando la cámara (Kdenlive, Shotcut,
-dvgrab, Kino, etc.).
 
 ---
 
-## 2. Obtener el proyecto y compilar
+## 3. Obtener el proyecto y compilar
 
 ```sh
 git clone https://github.com/hacastro-ia/tapepreserve.git
@@ -87,74 +132,94 @@ make sonda      # -> build/sonda        (CLI de diagnóstico y captura de prueba
 make app        # -> build/tapepreserve (aplicación GTK)
 ```
 
-Si falta algún paquete, `pkg-config` o el compilador avisará con el nombre del
-paquete que falta; instálalo con `sudo apt install ...`.
-
-Para abrir la aplicación directamente:
-
-```sh
-./build/tapepreserve
-```
+Si falta algún paquete, `pkg-config` o el compilador indicará cuál.
 
 ---
 
-## 3. Probar la cámara con la sonda (sin interfaz)
+## 4. Probar la captura con la sonda (sin interfaz)
 
-Con la cámara encendida, en modo VTR y con una cinta cargada:
+Con la cámara encendida, en modo VTR/PLAY y con una cinta cargada:
 
 ```sh
 ./build/sonda list
 ./build/sonda info
 ```
 
-Captura corta de prueba (60 s por defecto; guarda en `~/PruebasCintas`):
+La salida muestra el modelo, el fabricante, el nodo FireWire real (por ejemplo
+`/dev/fw1`), la tarjeta (`0`, `1`, …) y el GUID.
+
+Captura de prueba de 60 segundos:
 
 ```sh
 ./build/sonda capturar --segundos 60 --formato auto --etiqueta prueba --destino ~/PruebasCintas
 ```
 
-Opciones de `capturar`:
+Opciones:
 
 - `--segundos N`: duración de la prueba (60 por defecto).
 - `--formato auto|dv|hdv`: detecta por AV/C o fuerza el formato.
-- `--etiqueta X`: etiqueta de la cinta (nombre de carpeta).
+- `--etiqueta X`: etiqueta de la cinta.
 - `--destino RUTA`: carpeta base de salida.
-- `--puerto N`: número de puerto FireWire (0 = `/dev/fw0`).
+- `--puerto N`: forzar tarjeta FireWire (`0` = `/dev/fw0`, `1` = `/dev/fw1`, …).
 - `--guid HEX`: elegir una cámara concreta.
 
-Cuando termine, la salida indicará la carpeta de la cinta, el maestro, las
-escenas y el informe.
+La sonda avisa si hay menos de 15 GB libres y se niega si hay menos de 1 GB.
 
 ---
 
-## 4. Usar la aplicación gráfica
+## 5. Usar la aplicación gráfica
 
 ```sh
 ./build/tapepreserve
 ```
 
-La ventana tiene el mismo diseño que la versión macOS:
+La ventana mantiene el diseño de macOS:
 
-- **CÁMARA**: modelo, fabricante/GUID, formato detectado (DV/Digital8 o HDV),
-  estado de transporte y timecode.
+- **CÁMARA**: modelo, fabricante, nodo FireWire (`/dev/fwN`), GUID, formato
+  detectado (DV/Digital8 o HDV), estado de transporte y timecode.
 - **TRANSPORTE**: `Rebobinar`, `Atrás`, `Parar`, `Pausa`, `Reproducir`,
-  `Adelantar`. Con la captura en marcha, solo `Pausa/Reanudar` y `Detener`.
+  `Adelantar`. En reposo usan libavc1394; durante la captura solo está activa
+  `Pausa/Reanudar` (se envía a dvgrab) y `Detener captura`.
 - **CINTA**: etiqueta, carpeta de destino (`Elegir…`), formato
   (`Automático → DV/Digital8 → HDV`), `● CAPTURAR CINTA` / `■ DETENER CAPTURA`,
   `Abrir carpeta` y `Volver a dividir`.
-- **Monitor** de vista previa (640×360 máximo, se escala a 560×315 en Linux).
+- **Monitor** de vista previa (la vista previa se alimenta del maestro que dvgrab
+  va escribiendo; si ffmpeg falta, se indica y la captura sigue).
 - **Tira LCD**: timecode, fecha/hora de grabación, duración, tamaño, libre en
-  disco y errores (CC en HDV; DV corruptos/modo incorrecto en DV).
+  disco y errores.
 - **ESCENAS** y **REGISTRO**.
 
 Flujo:
 
 1. Conecta la cámara al FireWire, enciéndela en **VTR/PLAY** con una cinta
    grabada.
-2. Elige la etiqueta, la carpeta de destino y el formato (Automático o manual).
-3. Pulsa `● CAPTURAR CINTA`.
-4. Al terminar la cinta, pulsa `■ DETENER CAPTURA`.
+2. Elige la etiqueta, la carpeta de destino y el formato (`Automático` o manual).
+3. Pulsa `● CAPTURAR CINTA`. La app comprueba el espacio libre y lanza dvgrab.
+4. Al terminar la cinta, pulsa `■ DETENER CAPTURA`. La app envía `q` a dvgrab
+   para que cierre el archivo limpiamente (con `SIGINT` de respaldo).
 5. Espera a «Listo: captura y división terminadas.».
+
+### Comando exacto que ejecuta dvgrab
+
+La aplicación ejecuta, sin pasar por un shell:
+
+```text
+dvgrab -interactive -card <puerto> -guid <guid> -format raw|hdv -s 0 -F 0 <ruta_base>
+```
+
+- `-card <puerto>`: índice de tarjeta raw1394 que corresponde a `/dev/fwN`.
+- `-guid <guid>`: selecciona la cámara detectada.
+- `-format raw`: DV/Digital8 → `.dv`; `-format hdv`: HDV → `.m2t`.
+- `-s 0 -F 0`: sin límite de tamaño ni de fotogramas, para que la cinta completa
+  quede en un solo maestro. No se usa `-autosplit`.
+- dvgrab escribe `<ruta_base>-001.dv|.m2t`; al cerrar, la aplicación lo renombra
+  a `<ruta_base>.dv|.m2t` sin modificar ningún byte.
+- Teclas interactivas usadas: `c` (iniciar captura), `k` (pausa), `p`
+  (reproducir), `q` (salir y cerrar el archivo).
+- Antes de capturar se ejecuta `dvgrab -v` y `dvgrab --help` para registrar la
+  versión instalada y comprobar que la versión de dvgrab anuncia las opciones
+  usadas (`-card`, `-guid`, `-format`, `-interactive`, `-size`). Si alguna no
+  existe, se avisa o se detiene con un mensaje claro.
 
 ### Archivos generados
 
@@ -172,20 +237,18 @@ Flujo:
     └── captura.txt
 ```
 
-- El **maestro** es la copia completa y sin modificar de la cinta. Se escribe en
-  `.part` y se renombra al cerrar correctamente.
-- Las **escenas** son copias literales de rangos de bytes del maestro:
-  - DV: límite de fotograma DV (120000 o 144000 bytes).
-  - HDV: límite de GOP (inicio de PES de vídeo con `sequence_header` o
-    `GOP header`), copiando paquetes TS completos. Si hace falta, se anteponen
-    los paquetes PAT y PMT originales del maestro, sin modificar ningún byte.
-- **Volver a dividir** regenera las escenas desde el maestro, sin recapturar. Si
-  la aplicación se reinició, pide elegir el archivo maestro `.dv`, `.m2t` o
-  `.ts`.
+- El **maestro** es la copia completa y sin modificar de la cinta.
+- Las **escenas** son copias literales de rangos de bytes del maestro, sin
+  recodificar (DV: límite de fotograma; HDV: límite de GOP con PAT/PMT originales
+  si hace falta).
+- Las capturas existentes no se sobrescriben: si la carpeta ya existe se añade
+  `_2`, `_3`, … y nunca se reemplaza un maestro existente.
+- En la etapa 2 se cambiará el nombre de cada escena para incluir también la
+  etiqueta de la cinta y el número de escena.
 
 ---
 
-## 5. Crear e instalar el paquete `.deb`
+## 6. Crear e instalar el paquete `.deb`
 
 En Linux Mint, después de `make app`:
 
@@ -196,70 +259,61 @@ make instalador
 Genera:
 
 ```text
-build/tapepreserve_0.3.0_amd64.deb
+build/tapepreserve_0.4.0_amd64.deb
 ```
 
 Instalar:
 
 ```sh
-sudo apt install ./build/tapepreserve_0.3.0_amd64.deb
+sudo apt install ./build/tapepreserve_0.4.0_amd64.deb
 ```
 
-Después aparece **TapePreserve** en el menú de aplicaciones y también se puede
-ejecutar con:
-
-```sh
-tapepreserve
-```
-
-El paquete instala:
-
-- `/usr/bin/tapepreserve`
-- `/usr/share/applications/tapepreserve.desktop`
-- `/usr/share/icons/hicolor/scalable/apps/tapepreserve.svg`
-- documentación y licencias en `/usr/share/doc/tapepreserve/`
-
-Dependencias del paquete: `libgtk-3-0`, `libraw1394-11`, `libiec61883-0`,
-`libavc1394-0` (con alternativas `t64` para Ubuntu 24.04/Mint 22) y recomienda
-`ffmpeg`.
+Después aparece **TapePreserve** en el menú de aplicaciones y se puede ejecutar
+como `tapepreserve`. El paquete depende de `dvgrab`, `libgtk-3-0`,
+`libraw1394-11` y `libavc1394-0` (con alternativas `t64` en Ubuntu 24.04/Mint
+22) y recomienda `ffmpeg`.
 
 ---
 
-## 6. Diferencias y limitaciones conocidas en Linux
+## 7. Limitaciones conocidas
 
-- **Detectar formato automático**: en macOS se consulta el oPCR; en Linux se
-  consulta por AV/C el modo de señal de salida (opcode `0x78`), el mismo método
-  que usa `dvgrab`. Algunas cámaras pueden reportar DV estando en HDV o no
-  responder: en ese caso elige `DV / Digital8` o `HDV` manualmente.
-- Si la negociación CMP (`iec61883_cmp_connect`) falla, se intenta el canal
-  broadcast 63. Si no llegan datos, comprueba que la cámara está en PLAY y que el
-  cable/IRM funcionan.
-- En HDV, el stream de metadatos de fecha/hora y timecode que se interpreta es
-  el flujo AUX de Sony (el mismo que en macOS). Cámaras HDV JVC/Canon que no
-  incluyan ese flujo no darán fecha/timecode: se capturará el vídeo igual y las
-  escenas quedarán sin cortes automáticos.
-- La duración de cada escena HDV es estimada; los rangos de bytes del maestro son
+- La detección automática de formato consulta por AV/C el modo de señal de
+  salida (opcode `0x78`, el mismo método de dvgrab). Algunas cámaras pueden
+  reportar mal o no responder: en ese caso elige `DV / Digital8` o `HDV`
+  manualmente.
+- En HDV, el stream de metadatos AUX que se interpreta es el de Sony. Cámaras
+  HDV JVC/Canon que no incluyan ese flujo no darán fecha/timecode y no se
+  cortarán automáticamente.
+- La duración por escena HDV es estimada; los rangos de bytes del maestro son
   exactos.
-- La vista previa usa `ffmpeg`; si no está instalado, la captura y la división
-  funcionan sin ella.
-- Si el disco de destino es FAT32, se avisa; usa ext4, btrfs, xfs, etc.
+- La vista previa depende de `ffmpeg`; sin él, la captura y la división
+  funcionan igual.
+- Si el disco de destino es FAT32 se avisa; usa ext4, btrfs, xfs, etc.
 
 ---
 
-## 7. Verificación realizada
+## 8. Verificación realizada
 
 En este entorno de desarrollo (Windows, sin Linux ni FireWire):
 
-- `make probar` equivalente compilado con clang 22 (Zig) y ejecutado contra
-  stubs de POSIX/CommonCrypto: **TODO OK (0 fallos)**. Cubre DV NTSC con
-  3 escenas, DV PAL, HDV con 10 GOPs y 2 escenas, prefijo PAT/PMT, copia literal,
-  re-división sin modificar el maestro y lectura de `captura.txt`.
-- `src/nucleo/motor_linux.cpp` y `src/linux/sonda_linux.cpp`: compilados con
-  clang contra las cabeceras reales de libraw1394, libiec61883 y libavc1394
-  (objetivo Linux musl), **sin errores**.
-- El **paquete GTK no se ha podido compilar ni ejecutar en un Linux real** desde
-  esta máquina Windows. La interfaz GTK y la integración FireWire en Linux deben
-  probarse en tu Linux Mint.
+- Pruebas del núcleo (`tests/prueba_nucleo.cpp`): **TODO OK (0 fallos)**,
+  incluyendo DV NTSC/PAL, HDV con corte en GOP, prefijo PAT/PMT, copia literal,
+  re-división sin modificar el maestro, `captura.txt`, argumentos de dvgrab y
+  lectura de sus líneas de estado/advertencias.
+- `src/nucleo/motor_linux.cpp`, `src/nucleo/dvgrab_util.cpp`,
+  `src/linux/sonda_linux.cpp` y todo el núcleo común: compilados con clang
+  contra las cabeceras reales de libraw1394 y libavc1394 para Linux glibc y
+  musl, **sin errores**.
+- `herramientas/crear_deb.sh` y `herramientas/configurar_firewire.sh`:
+  sintaxis comprobada con `bash -n`.
 
-Si `make app` o `make sonda` da un error en tu Mint, envía el texto completo
-del error tal cual para corregirlo.
+**Pendiente de probar en tu Linux Mint:**
+
+- Compilación y arranque de la interfaz GTK.
+- `make app` en tu versión de Linux Mint.
+- Captura real con dvgrab, cámara en `/dev/fw1`, pausa/reanudar, parada y
+  generación del maestro.
+- Vista previa con ffmpeg y creación del `.deb`.
+
+Si `make app` o `make sonda` da un error en tu Mint, envía el texto completo del
+error tal cual para corregirlo.

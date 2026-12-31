@@ -639,7 +639,7 @@ static NSScrollView *CrearCajaTexto(NSTextView **outTV, CGFloat tamFuente)
     [_lblDuracion setStringValue:AStr(tp::duracionHMS(e.duracion_s))];
     [_lblTamano setStringValue:AStr(tp::humanSize(e.bytes))];
     [_lblLibre setStringValue:(e.libre_ok ? AStr(tp::humanSize(e.libre_bytes)) : @"—")];
-    const uint64_t errs = (e.formato == tp::FORMATO_HDV) ? e.cc_errors : (e.dropped + e.wrong_mode);
+    const uint64_t errs = e.cc_errors + e.dropped + e.wrong_mode;
     [_lblErrores setStringValue:[NSString stringWithFormat:@"%llu", (unsigned long long)errs]];
     [_lblErrores setTextColor:(errs > 0 ? [Tema aviso] : [Tema bueno])];
 

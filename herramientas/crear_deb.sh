@@ -54,7 +54,7 @@ Version: ${VERSION}
 Section: video
 Priority: optional
 Architecture: ${ARCH}
-Depends: libgtk-3-0 | libgtk-3-0t64, libraw1394-11 | libraw1394-11t64, libiec61883-0 | libiec61883-0t64, libavc1394-0 | libavc1394-0t64
+Depends: dvgrab, libgtk-3-0 | libgtk-3-0t64, libraw1394-11 | libraw1394-11t64, libavc1394-0 | libavc1394-0t64
 Recommends: ffmpeg
 Maintainer: Hamilton Castro <hacastro-ia@users.noreply.github.com>
 Description: Captura y preservación de cintas MiniDV, Digital8 y HDV por FireWire

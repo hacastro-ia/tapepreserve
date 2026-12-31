@@ -947,6 +947,9 @@ bool escribirCapturaTxt(const std::string &carpeta_cinta, const DatosCaptura &c,
     s += "dv_modo_incorrecto=" + std::to_string(c.dv_modo_incorrecto) + "\n";
     s += "hdv_cc_errores=" + std::to_string(c.hdv_cc_errores) + "\n";
     s += "hdv_paquetes_perdidos=" + std::to_string(c.hdv_paquetes_perdidos) + "\n";
+    s += "version_dvgrab=" + escaparTxt(c.version_dvgrab) + "\n";
+    s += "dvgrab_perdidos=" + std::to_string(c.dvgrab_perdidos) + "\n";
+    s += "dvgrab_danados=" + std::to_string(c.dvgrab_danados) + "\n";
     s += "libre_antes=" + std::to_string(c.libre_antes) + "\n";
     s += "tiene_libre_antes=" + std::string(c.tiene_libre_antes ? "1" : "0") + "\n";
     s += "libre_despues=" + std::to_string(c.libre_despues) + "\n";
@@ -984,6 +987,9 @@ bool leerCapturaTxt(const std::string &carpeta_cinta, DatosCaptura *captura, Dat
             else if (k == "dv_modo_incorrecto") captura->dv_modo_incorrecto = strtoull(v.c_str(), nullptr, 10);
             else if (k == "hdv_cc_errores") captura->hdv_cc_errores = strtoull(v.c_str(), nullptr, 10);
             else if (k == "hdv_paquetes_perdidos") captura->hdv_paquetes_perdidos = strtoull(v.c_str(), nullptr, 10);
+            else if (k == "version_dvgrab") captura->version_dvgrab = v;
+            else if (k == "dvgrab_perdidos") captura->dvgrab_perdidos = strtoull(v.c_str(), nullptr, 10);
+            else if (k == "dvgrab_danados") captura->dvgrab_danados = strtoull(v.c_str(), nullptr, 10);
             else if (k == "libre_antes") captura->libre_antes = strtoull(v.c_str(), nullptr, 10);
             else if (k == "tiene_libre_antes") captura->tiene_libre_antes = (v == "1");
             else if (k == "libre_despues") captura->libre_despues = strtoull(v.c_str(), nullptr, 10);

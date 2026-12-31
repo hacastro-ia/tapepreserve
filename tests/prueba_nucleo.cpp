@@ -1,6 +1,7 @@
 // Prueba del núcleo de división con flujos DV y HDV sintéticos.
 #include "nucleo/divisor.h"
 #include "nucleo/informe.h"
+#include "nucleo/dvgrab_util.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -341,6 +342,31 @@ int main(int argc, char **argv)
     probarHdv(base);
     check(tp::sanitizarEtiqueta("Cinta ñandú 2005 / A") == "Cinta-nandu-2005-A", "sanitizarEtiqueta con acentos y barra");
     check(tp::formatoPorExtension("x.dv") == tp::FORMATO_DV && tp::formatoPorExtension("x.M2T") == tp::FORMATO_HDV, "formatoPorExtension");
+
+    // --- dvgrab: argumentos y lectura de salida ---
+    {
+        tp::dvgrab::Opciones o;
+        o.puerto = 1; o.guid = 0x080046; o.hdv = true; o.base = "/tmp/maestro/MAESTRO_Cinta";
+        std::vector<std::string> a = tp::dvgrab::construirArgumentos(o);
+        std::vector<std::string> esperado = { "-interactive", "-card", "1", "-guid", "80046", "-format", "hdv", "-s", "0", "-F", "0", "/tmp/maestro/MAESTRO_Cinta" };
+        check(a == esperado, "dvgrab: argumentos HDV con -card 1 y -guid");
+        o.puerto = -1; o.guid = 0; o.hdv = false;
+        a = tp::dvgrab::construirArgumentos(o);
+        std::vector<std::string> esperado2 = { "-interactive", "-format", "raw", "-s", "0", "-F", "0", "/tmp/maestro/MAESTRO_Cinta" };
+        check(a == esperado2, "dvgrab: argumentos DV sin -card ni -guid");
+    }
+    {
+        tp::dvgrab::Linea l = tp::dvgrab::interpretarLinea("Warning: 3 dropped frames.");
+        check(l.esAdvertenciaPerdidos && l.perdidos == 3, "dvgrab: Warning dropped frames");
+        l = tp::dvgrab::interpretarLinea("Warning: 2 damaged frames.");
+        check(l.esAdvertenciaDanados && l.danados == 2, "dvgrab: Warning damaged frames");
+        l = tp::dvgrab::interpretarLinea("Error: no camera exists");
+        check(l.esError, "dvgrab: Error no camera exists");
+        l = tp::dvgrab::interpretarLinea("\"MAESTRO-001.dv\":    12.34 MiB   300 frames timecode 00:00:05.00 date 2005.07.14 18:32:05");
+        check(l.esEstadoFinal && l.frames == 300 && l.timecode == "00:00:05:00" && l.fecha == "2005-07-14 18:32:05", "dvgrab: linea de estado final");
+        l = tp::dvgrab::interpretarLinea("   \"Playing\" \"00:00:05.00\" \"x.dv\"   5.00 sec");
+        check(!l.esEstadoFinal && !l.esError, "dvgrab: linea de estado interactivo se ignora");
+    }
     printf("\n%s (%d fallo(s))\n", fallos == 0 ? "TODO OK" : "HAY FALLOS", fallos);
     return fallos == 0 ? 0 : 1;
 }

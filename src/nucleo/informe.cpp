@@ -109,6 +109,9 @@ std::string generarManifiestoJson(const ResultadoDivision &res, const OpcionesDi
     j += "    \"dv_modo_incorrecto\": " + numero(c.dv_modo_incorrecto) + ",\n";
     j += "    \"hdv_cc_errores\": " + numero(c.hdv_cc_errores) + ",\n";
     j += "    \"hdv_paquetes_perdidos\": " + numero(c.hdv_paquetes_perdidos) + ",\n";
+    j += "    \"version_dvgrab\": \"" + escaparJson(c.version_dvgrab) + "\",\n";
+    j += "    \"dvgrab_perdidos\": " + numero(c.dvgrab_perdidos) + ",\n";
+    j += "    \"dvgrab_danados\": " + numero(c.dvgrab_danados) + ",\n";
     j += "    \"libre_antes\": " + numero(c.libre_antes) + ",\n";
     j += "    \"tiene_libre_antes\": " + std::string(c.tiene_libre_antes ? "true" : "false") + ",\n";
     j += "    \"libre_despues\": " + numero(c.libre_despues) + ",\n";
@@ -206,6 +209,7 @@ std::string generarInformeTxt(const ResultadoDivision &res, const OpcionesDivisi
     t += "----------------------------------------------------------------------\n";
     t += "Dispositivo:         " + (c.dispositivo.empty() ? "(no registrado)" : c.dispositivo) + "\n";
     if (!c.guid.empty()) t += "GUID:                  " + c.guid + "\n";
+    if (!c.version_dvgrab.empty()) t += "dvgrab:                " + c.version_dvgrab + "\n";
     t += "Inicio:               " + (c.inicio.empty() ? "(no registrado)" : c.inicio) + "\n";
     t += "Fin:                  " + (c.fin.empty() ? "(no registrado)" : c.fin) + "\n";
     t += "Motivo de parada:    " + (c.motivo_parada.empty() ? "(no registrado)" : c.motivo_parada) + "\n";
@@ -223,8 +227,9 @@ std::string generarInformeTxt(const ResultadoDivision &res, const OpcionesDivisi
     {
         t += "  HDV errores de continuidad (CC): " + numero(m.hdv_cc_errors) + "\n";
         t += "  HDV errores de sincronismo TS:   " + numero(m.ts_sync_errors) + "\n";
-        t += "  HDV paquetes perdidos:          " + numero(c.hdv_paquetes_perdidos) + "\n";
     }
+    t += "  dvgrab cuadros perdidos:        " + numero(c.dvgrab_perdidos) + "\n";
+    t += "  dvgrab cuadros dañados:         " + numero(c.dvgrab_danados) + "\n";
     t += "\n";
 
     t += "----------------------------------------------------------------------\n";

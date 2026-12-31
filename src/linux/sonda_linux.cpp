@@ -56,6 +56,7 @@ static int cmdList()
         const tp::InfoDispositivo &d = lista[i];
         printf("  [%d] %s\n", (int)i, d.nombre.c_str());
         printf("       Fabricante:      %s\n", d.fabricante.c_str());
+        printf("       FireWire:        %s (tarjeta %d)\n", d.ruta_dispositivo.empty() ? "?" : d.ruta_dispositivo.c_str(), d.puerto_firewire);
         printf("       GUID:            0x%016llX\n", (unsigned long long)d.guid);
         printf("       Subunidad cinta: %s\n", d.subunidad_cinta ? "sí" : "no");
         printf("\n");
@@ -78,6 +79,7 @@ static int cmdInfo(uint64_t guid)
     printf("======================================================================\n");
     printf("  Dispositivo:     %s\n", info.nombre.c_str());
     printf("  Fabricante:      %s\n", info.fabricante.c_str());
+    printf("  FireWire:        %s (tarjeta %d)\n", info.ruta_dispositivo.empty() ? "?" : info.ruta_dispositivo.c_str(), info.puerto_firewire);
     printf("  GUID:              0x%016llX\n", (unsigned long long)info.guid);
     printf("  Formato actual:  %s\n", tp::nombreFormato(info.formato_actual));
     printf("  Estado transporte: %s\n", info.estado_transporte.c_str());
@@ -136,6 +138,23 @@ static int cmdCapturar(int argc, char **argv)
     {
         fprintf(stderr, "error: --segundos debe ser mayor que 0\n");
         return 2;
+    }
+
+    // Aviso previo de espacio libre.
+    {
+        unsigned long long libre = 0;
+        if (tp::libreEnRuta(op.destino, &libre, nullptr))
+        {
+            printf("Espacio libre en destino: %s\n", tp::humanSize(libre).c_str());
+            if (libre < (unsigned long long)(1024ULL * 1024 * 1024))
+            {
+                fprintf(stderr, "error: no hay espacio suficiente en '%s' (%s libres; mínimo 1 GB).\n",
+                        op.destino.c_str(), tp::humanSize(libre).c_str());
+                return 1;
+            }
+            if (libre < (unsigned long long)(15ULL * 1024 * 1024 * 1024))
+                fprintf(stderr, "aviso: quedan menos de 15 GB libres; una cinta completa puede no caber.\n");
+        }
     }
 
     tp::Motor motor;

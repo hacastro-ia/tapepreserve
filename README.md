@@ -1,7 +1,7 @@
 # TapePreserve
 
 Captura y preservación de cintas **MiniDV, Digital8 y HDV** por FireWire en
-**macOS 10.13 High Sierra** (Intel x86_64) y **Linux Mint** (x86_64, GTK 3 + libraw1394/libiec61883/libavc1394), **sin recomprimir ni transcodificar**.
+**macOS 10.13 High Sierra** (Intel x86_64) y **Linux Mint** (x86_64, GTK 3 + dvgrab + libraw1394/libavc1394), **sin recomprimir ni transcodificar**.
 
 - **DV / Digital8** → DIF bruto en archivos `.dv`
 - **HDV** → MPEG-2 Transport Stream bruto en archivos `.m2t` (vídeo + audio
@@ -23,12 +23,15 @@ escenas se pueden volver a generar sin recapturar.
   **La interfaz AppKit y la integración completa con cámara están pendientes de
   compilar y probar en el Mac del usuario**: este desarrollo se hizo desde Windows,
   sin macOS, Xcode ni FireWire.
-- **Portación a Linux Mint:** implementada con GTK 3 y libraw1394/libiec61883/
-  libavc1394 (`src/nucleo/motor_linux.cpp`, `src/linux/main_gtk.cpp`,
-  `src/linux/sonda_linux.cpp`, `herramientas/crear_deb.sh`). Ver
+- **Portación a Linux Mint (etapa 1: captura):** usa **dvgrab** para capturar
+  (`-format raw` / `-format hdv`) y libraw1394/libavc1394 para detectar la
+  cámara en cualquier `/dev/fw*` y controlar el transporte en reposo. Código en
+  `src/nucleo/motor_linux.cpp`, `src/nucleo/dvgrab_util.*`,
+  `src/linux/main_gtk.cpp`, `src/linux/sonda_linux.cpp`,
+  `herramientas/crear_deb.sh` y `herramientas/configurar_firewire.sh`. Ver
   `docs/LINUX_MINT.md`. El núcleo común y el motor Linux se compilaron con clang
-  contra las cabeceras reales de las bibliotecas; la interfaz GTK está pendiente
-  de compilar y probar en un Linux Mint real.
+  contra las cabeceras reales de las bibliotecas; la interfaz GTK y la captura
+  real con dvgrab están pendientes de probar en un Linux Mint real.
 
 Documentación adicional:
 - `docs/ARQUITECTURA.md` — decisiones técnicas, versiones, riesgos (macOS).
@@ -85,7 +88,7 @@ puede generar el binario `.app` desde Windows):
 ```sh
 cd ~/tapepreserve
 make app
-make instalador        # -> build/TapePreserve-0.3.0.dmg   (recomendado)
+make instalador        # -> build/TapePreserve-0.4.0.dmg   (recomendado)
 # o, si además quieres un paquete .pkg para el Instalador de macOS:
 make paquete           # -> build/TapePreserve-0.2.0.dmg + build/TapePreserve-0.2.0.pkg
 ```
@@ -337,7 +340,7 @@ Probado en este entorno de desarrollo (Windows, sin macOS, Linux ni FireWire):
   y HDV sintéticos: **VÁLIDO**.
 - **Linux:** `src/nucleo/motor_linux.cpp`, `src/linux/sonda_linux.cpp` y todo el
   núcleo común compilados con clang contra las cabeceras reales de libraw1394,
-  libiec61883 y libavc1394 para objetivos Linux glibc y musl: **sin errores**.
+  libavc1394 para objetivos Linux glibc y musl: **sin errores**.
 - La fase 2 (`build/sonda`) fue probada por el usuario en su Mac con macOS
   10.13.6 y cámara real: **confirmada como funcional**.
 
@@ -346,7 +349,7 @@ Pendiente de probar en hardware real (no se puede hacer desde Windows):
 - **macOS:** `make app` con Xcode 10.1 / SDK 10.14 y arranque de la interfaz
   AppKit.
 - **Linux Mint:** `make app` con GTK 3, arranque de la interfaz GTK y captura con
-  cámara real usando libraw1394/libiec61883/libavc1394.
+  cámara real usando **dvgrab** (incluida la cámara en `/dev/fw1`).
 - Captura completa de una cinta real desde la app, con pausa, vista previa y
   detección de cámara (en ambas plataformas).
 - Vista previa con `ffmpeg` concreto en cada sistema.
@@ -362,4 +365,5 @@ Ver `LICENCIAS.md`. Resumen:
 - `third_party/AVCVideoServices`: código de ejemplo de Apple (FireWire SDK 26),
   licencia de ejemplo de Apple que permite redistribuir conservando los avisos.
 
-No se usa dvgrab ni bibliotecas que no funcionen en High Sierra.
+En macOS no se usa dvgrab ni bibliotecas que no funcionen en High Sierra; en Linux
+Mint la captura se hace con el `dvgrab` nativo.

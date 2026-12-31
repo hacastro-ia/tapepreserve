@@ -1,24 +1,26 @@
 //
-//  motor_linux.cpp — implementación de Motor para Linux (Linux Mint) usando
-//  libraw1394 + libiec61883 + libavc1394.
+//  motor_linux.cpp — captura Linux usando dvgrab (raw/hdv), con descubrimiento
+//  de la cámara en cualquier /dev/fw* y control de cinta por libavc1394.
 //
-//  Equivalencias con la versión macOS (AVCVideoServices de Apple):
-//    - AVCDeviceController / AVCDevice  -> libraw1394 + rom1394
-//    - DVReceiver                        -> iec61883_dv_fb_* (DIF completo)
-//    - MPEG2Receiver                     -> iec61883_mpeg2_recv_* (TS 188 bytes)
-//    - AVCDevice::AVCCommand (transporte) -> libavc1394 avc1394_transaction()
-//    - Conexión de plug / canal          -> iec61883_cmp_connect / cmp_disconnect
-//
-//  Igual que en macOS:
-//    - el maestro se escribe en .part y se renombra al cerrar correctamente;
-//    - los bytes se escriben tal cual (DV: fotogramas DIF; HDV: paquetes TS);
-//    - la vista previa va por una cola acotada y no bloquea la captura.
+//  Decisiones de esta etapa:
+//    - La captura la hace SIEMPRE dvgrab: no se reimplementa con libiec61883.
+//    - dvgrab corre en modo interactivo para poder pausar/reanudar/cerrar la
+//      captura desde la aplicación con las teclas documentadas por dvgrab:
+//        'c' iniciar captura, 'k' pausa, 'p' play, 'q' salir y cerrar archivo.
+//    - Se pasa la tarjeta real (-card N) y el GUID de la cámara (-guid HEX);
+//      nada de asumir /dev/fw1.
+//    - -s 0 -F 0 y sin -autosplit: un solo archivo maestro. dvgrab lo llamará
+//      <base>-001.dv|.m2t; al terminar se renombra a <base>.dv|.m2t sin tocar
+//      un solo byte.
+//    - La aplicación lee SOLO en modo lectura el archivo que dvgrab va creando
+//      para mostrar timecode, fecha, duración, tamaño y errores en vivo, y para
+//      alimentar la vista previa con ffmpeg. Nunca bloquea ni modifica a dvgrab.
 //
 #include "nucleo/motor.h"
+#include "nucleo/dvgrab_util.h"
 #include "nucleo/vista_previa.h"
 
 #include <libraw1394/raw1394.h>
-#include <libiec61883/iec61883.h>
 #include <libavc1394/avc1394.h>
 #include <libavc1394/avc1394_vcr.h>
 #include <libavc1394/rom1394.h>
@@ -30,13 +32,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <dirent.h>
 #include <fcntl.h>
 #include <mutex>
-#include <sys/select.h>
+#include <signal.h>
+#include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace tp {
@@ -51,12 +57,30 @@ static const uint32_t kStatVcr = AVC1394_CTYPE_STATUS |
 
 struct NodoFW
 {
-    int puerto = 0;
-    int nodo = 0;
+    int puerto = -1;
+    std::string rutaPuerto;     // /dev/fw0, /dev/fw1, ...
+    int nodo = 0;               // nodo físico 0..63
     uint64_t guid = 0;
     std::string nombre;
     std::string fabricante;
     bool tiene_vcr = false;
+};
+
+struct LiveDatos
+{
+    tapecap::TapeMeta meta;
+    bool hayMeta = false;
+    tapecap::HdvStats stats;
+    bool hayStats = false;
+    uint64_t bytes = 0;
+    uint64_t frames = 0;         // fotogramas DV o paquetes TS
+    uint64_t pictures = 0;      // HDV: picture_header
+    uint64_t ccErrors = 0;
+    double fps = 0.0;
+    int ancho = 0, alto = 0;
+    bool hv = false, ha = false, hx = false;
+    int hat = 0;
+    size_t frameSize = 0;
 };
 
 static double nowMono()
@@ -73,47 +97,60 @@ static std::string guidHex(uint64_t guid)
     return b;
 }
 
-static raw1394handle_t abrirPuerto(int puerto)
+static std::string limpiarTexto(const std::string &s)
 {
-    return raw1394_new_handle_on_port(puerto);
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
+    return s.substr(a, b - a);
 }
 
-// Enumera los nodos AV/C del bus local. Si hay nodos con subunidad VCR se
-// devuelven solo esos (cámaras/grabadoras); si no, todos los AV/C para que el
-// usuario vea al menos el dispositivo.
-static std::vector<NodoFW> enumerarNodos(raw1394handle_t handle, int puerto)
+// ---------------------------------------------------------------------------
+// Puertos FireWire: lista todos los /dev/fwN que reporta libraw1394
+// ---------------------------------------------------------------------------
+static std::vector<std::pair<int, std::string>> listarPuertosFireWire()
 {
-    std::vector<NodoFW> todos;
-    if (!handle) return todos;
-    const int n = raw1394_get_nodecount(handle);
-    const int local = (int)(raw1394_get_local_id(handle) & 0x3f);
+    std::vector<std::pair<int, std::string>> res;
+    raw1394handle_t h = raw1394_new_handle();
+    if (!h) return res;
+    struct raw1394_portinfo pinf[16];
+    const int n = raw1394_get_port_info(h, pinf, 16);
+    for (int i = 0; i < n && i < 16; i++)
+        res.push_back(std::make_pair(i, std::string(pinf[i].name)));
+    raw1394_destroy_handle(h);
+    return res;
+}
 
+static std::vector<NodoFW> enumerarNodosEnPuerto(int puerto, const std::string &rutaPuerto)
+{
+    std::vector<NodoFW> res;
+    raw1394handle_t h = raw1394_new_handle_on_port(puerto);
+    if (!h) return res;
+
+    const int n = raw1394_get_nodecount(h);
+    const int local = (int)(raw1394_get_local_id(h) & 0x3f);
     for (int i = 0; i < n; i++)
     {
         if (i == local) continue;
         rom1394_directory dir;
         memset(&dir, 0, sizeof(dir));
-        if (rom1394_get_directory(handle, (nodeid_t)i, &dir) < 0)
+        if (rom1394_get_directory(h, (nodeid_t)i, &dir) < 0)
         {
             rom1394_free_directory(&dir);
             continue;
         }
-        const bool esAvc = (rom1394_get_node_type(&dir) == ROM1394_NODE_TYPE_AVC);
-        if (!esAvc)
+        if (rom1394_get_node_type(&dir) != ROM1394_NODE_TYPE_AVC)
         {
             rom1394_free_directory(&dir);
             continue;
         }
-
         NodoFW nodo;
         nodo.puerto = puerto;
+        nodo.rutaPuerto = rutaPuerto;
         nodo.nodo = i;
-        nodo.guid = (uint64_t)rom1394_get_guid(handle, (nodeid_t)i);
-
+        nodo.guid = (uint64_t)rom1394_get_guid(h, (nodeid_t)i);
         if (dir.label && dir.label[0])
-        {
             nodo.nombre = dir.label;
-        }
         else
         {
             char b[64];
@@ -125,11 +162,25 @@ static std::vector<NodoFW> enumerarNodos(raw1394handle_t handle, int puerto)
             snprintf(b, sizeof(b), "Fabricante 0x%06X", (unsigned)(dir.vendor_id & 0xFFFFFF));
             nodo.fabricante = b;
         }
-        nodo.tiene_vcr = (avc1394_check_subunit_type(handle, (nodeid_t)i, AVC1394_SUBUNIT_TYPE_VCR) > 0);
+        nodo.tiene_vcr = (avc1394_check_subunit_type(h, (nodeid_t)i, AVC1394_SUBUNIT_TYPE_VCR) > 0);
         rom1394_free_directory(&dir);
-        todos.push_back(nodo);
+        res.push_back(nodo);
     }
+    raw1394_destroy_handle(h);
+    return res;
+}
 
+// Si hay nodos con subunidad VCR se devuelven solo esos; si no, todos los AV/C.
+static std::vector<NodoFW> enumerarTodosLosNodos(int puertoFiltro)
+{
+    std::vector<NodoFW> todos;
+    const std::vector<std::pair<int, std::string>> puertos = listarPuertosFireWire();
+    for (size_t i = 0; i < puertos.size(); i++)
+    {
+        if (puertoFiltro >= 0 && puertos[i].first != puertoFiltro) continue;
+        std::vector<NodoFW> ns = enumerarNodosEnPuerto(puertos[i].first, puertos[i].second);
+        todos.insert(todos.end(), ns.begin(), ns.end());
+    }
     bool hayVcr = false;
     for (size_t i = 0; i < todos.size(); i++) if (todos[i].tiene_vcr) hayVcr = true;
     if (hayVcr)
@@ -152,9 +203,9 @@ static int elegirNodo(const std::vector<NodoFW> &nodos, uint64_t guid)
     return nodos.empty() ? -1 : 0;
 }
 
-// Consulta AV/C OUTPUT SIGNAL MODE (opcode 0x78): 0x10/0x90/0x1A/0x9A = HDV.
-// Es la misma consulta que usa dvgrab (AVC::isHDV). Algunos modelos pueden
-// reportar DV aunque estén en HDV; por eso la interfaz permite forzar el formato.
+// ---------------------------------------------------------------------------
+// AV/C (libavc1394) para detección y transporte en reposo
+// ---------------------------------------------------------------------------
 static bool detectarHdv(raw1394handle_t h, nodeid_t nodo, bool *consultado)
 {
     if (consultado) *consultado = false;
@@ -193,24 +244,11 @@ static bool enviarControl(raw1394handle_t h, nodeid_t nodo, uint32_t comando, st
     return true;
 }
 
-static bool enviarPlay(raw1394handle_t h, nodeid_t nodo, std::string *detalle)
-{
-    return enviarControl(h, nodo,
-        kCtlVcr | AVC1394_VCR_COMMAND_PLAY | AVC1394_VCR_OPERAND_PLAY_FORWARD, detalle);
-}
-
-static bool enviarStop(raw1394handle_t h, nodeid_t nodo, std::string *detalle)
-{
-    return enviarControl(h, nodo,
-        kCtlVcr | AVC1394_VCR_COMMAND_WIND | AVC1394_VCR_OPERAND_WIND_STOP, detalle);
-}
-
 static bool enviarPausa(raw1394handle_t h, nodeid_t nodo, std::string *detalle)
 {
     if (enviarControl(h, nodo,
         kCtlVcr | AVC1394_VCR_COMMAND_PLAY | AVC1394_VCR_OPERAND_PLAY_FORWARD_PAUSE, detalle))
         return true;
-    // Respaldo: WIND / pause (0x62)
     return enviarControl(h, nodo, kCtlVcr | AVC1394_VCR_COMMAND_WIND | 0x62, detalle);
 }
 
@@ -232,101 +270,284 @@ static std::string leerEstadoTransporte(raw1394handle_t h, nodeid_t nodo)
 }
 
 // ---------------------------------------------------------------------------
-// Sesión de captura (callbacks de libiec61883)
+// Ejecutables y ayuda
 // ---------------------------------------------------------------------------
-struct SesionLinux
+static std::string buscarEjecutable(const char *nombre, const char *envVar)
 {
-    FILE *out = nullptr;
-    VistaPrevia *vista = nullptr;
-    bool isHdv = false;
-    std::atomic<bool> *parar = nullptr;
-
-    std::atomic<unsigned long long> bytes{0};
-    std::atomic<unsigned long long> frames{0};      // fotogramas DV o paquetes TS
-    std::atomic<unsigned long long> dropped{0};     // fotogramas DV incompletos
-    std::atomic<unsigned long long> hdvDropped{0};  // paquetes TS perdidos (libiec61883)
-    std::atomic<size_t> ultimoFrameLen{0};
-    std::atomic<bool> writeError{false};
-
-    tapecap::HdvTsParser hdvParser;
-    mutable std::mutex metaMutex;
-    tapecap::TapeMeta latestMeta;
-    bool haveLatestMeta = false;
-    tapecap::HdvStats hdvStats;
-    bool haveHdvStats = false;
-
-    void publicarMeta(const tapecap::TapeMeta &m)
+    if (envVar)
     {
-        std::lock_guard<std::mutex> lk(metaMutex);
-        latestMeta = m;
-        haveLatestMeta = true;
+        const char *e = getenv(envVar);
+        if (e && *e && access(e, X_OK) == 0) return e;
     }
-    void publicarStats(const tapecap::HdvStats &s)
+    const char *dirs[] = { "/usr/bin", "/usr/local/bin", "/bin", "/snap/bin", nullptr };
+    for (int i = 0; dirs[i]; i++)
     {
-        std::lock_guard<std::mutex> lk(metaMutex);
-        hdvStats = s;
-        haveHdvStats = true;
+        std::string r = std::string(dirs[i]) + "/" + nombre;
+        if (access(r.c_str(), X_OK) == 0) return r;
     }
-};
-
-// DV: callback de fotograma completo. Devuelve 0 si todo va bien, -1 si falla.
-static int cbDvLinux(unsigned char *data, int len, int complete, void *refcon)
-{
-    SesionLinux *st = static_cast<SesionLinux *>(refcon);
-    if (!complete)
+    const char *path = getenv("PATH");
+    if (path)
     {
-        st->dropped.fetch_add(1);
-        return 0;
+        std::string lista(path);
+        size_t i = 0;
+        while (i <= lista.size())
+        {
+            size_t d = lista.find(':', i);
+            std::string dir = lista.substr(i, d == std::string::npos ? std::string::npos : d - i);
+            if (!dir.empty())
+            {
+                std::string r = dir + "/" + nombre;
+                if (access(r.c_str(), X_OK) == 0) return r;
+            }
+            if (d == std::string::npos) break;
+            i = d + 1;
+        }
     }
-    if (!data || len <= 0)
-    {
-        st->dropped.fetch_add(1);
-        return 0;
-    }
-    if (fwrite(data, 1, (size_t)len, st->out) != (size_t)len)
-    {
-        st->writeError.store(true);
-        if (st->parar) st->parar->store(true);
-        return -1;
-    }
-    st->bytes.fetch_add((unsigned long long)len);
-    st->frames.fetch_add(1);
-    st->ultimoFrameLen.store((size_t)len);
-    if (st->vista) st->vista->empujar(data, (size_t)len);
-
-    tapecap::TapeMeta m;
-    if (tapecap::DvParseFrame(data, (size_t)len, &m))
-        st->publicarMeta(m);
-    return 0;
+    return "";
 }
 
-// HDV: callback de paquetes TS. libiec61883 entrega normalmente 188 bytes por llamada.
-static int cbMpegLinux(unsigned char *data, int len, unsigned int dropped, void *refcon)
+static std::string capturarSalida(const std::string &exe, const std::vector<std::string> &args)
 {
-    SesionLinux *st = static_cast<SesionLinux *>(refcon);
-    if (dropped) st->hdvDropped.fetch_add(dropped);
-    if (!data || len <= 0) return 0;
+    int p[2];
+    if (pipe(p) != 0) return "";
+    std::vector<std::string> todos;
+    todos.push_back(exe);
+    todos.insert(todos.end(), args.begin(), args.end());
+    std::vector<char *> av;
+    for (size_t i = 0; i < todos.size(); i++) av.push_back(const_cast<char *>(todos[i].c_str()));
+    av.push_back(nullptr);
 
-    if (fwrite(data, 1, (size_t)len, st->out) != (size_t)len)
+    pid_t pid = fork();
+    if (pid < 0) { close(p[0]); close(p[1]); return ""; }
+    if (pid == 0)
     {
-        st->writeError.store(true);
-        if (st->parar) st->parar->store(true);
-        return -1;
+        dup2(p[1], STDOUT_FILENO);
+        dup2(p[1], STDERR_FILENO);
+        close(p[0]); close(p[1]);
+        execv(exe.c_str(), av.data());
+        _exit(127);
     }
-    st->bytes.fetch_add((unsigned long long)len);
+    close(p[1]);
+    std::string out;
+    char buf[512];
+    ssize_t n;
+    while ((n = read(p[0], buf, sizeof(buf))) > 0) out.append(buf, (size_t)n);
+    close(p[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return out;
+}
 
-    for (int off = 0; off + 188 <= len; off += 188)
+// ---------------------------------------------------------------------------
+// Lectura en solo lectura del maestro que dvgrab va creando
+// ---------------------------------------------------------------------------
+static std::vector<std::string> listarFragmentos(const std::string &carpeta, const std::string &nombreBase);
+
+static void hiloLecturaArchivo(const std::string &carpetaMaestro, const std::string &nombreBase,
+                                const std::string &rutaArchivo, bool useHdv, VistaPrevia *vista,
+                                LiveDatos *live, std::mutex *liveMtx, std::atomic<bool> *parar)
+{
+    int fd = -1;
+    uint64_t offset = 0;
+    std::vector<unsigned char> pendiente;
+    uint64_t frames = 0, pictures = 0;
+    tapecap::HdvTsParser parser;
+    size_t frameSize = 0;
+    bool formatoConocido = false;
+    tapecap::TapeMeta meta;
+    bool hayMeta = false;
+    tapecap::HdvStats stats;
+    bool hayStats = false;
+
+    while (true)
     {
-        const unsigned char *pkt = data + off;
-        st->hdvParser.Feed(pkt);
-        if (st->vista) st->vista->empujar(pkt, 188);
-    }
-    st->frames.fetch_add((unsigned long long)(len / 188));
+        if (fd < 0)
+        {
+            std::string ruta = rutaArchivo;
+            if (!existeArchivo(ruta))
+            {
+                std::vector<std::string> fs = listarFragmentos(carpetaMaestro, nombreBase);
+                if (!fs.empty()) ruta = fs[0];
+            }
+            if (existeArchivo(ruta))
+            {
+                fd = open(ruta.c_str(), O_RDONLY);
+                if (fd >= 0) { offset = 0; pendiente.clear(); }
+            }
+        }
+        if (fd >= 0)
+        {
+            off_t tam = lseek(fd, 0, SEEK_END);
+            if (tam > (off_t)offset)
+            {
+                lseek(fd, (off_t)offset, SEEK_SET);
+                std::vector<unsigned char> buf(256 * 1024);
+                while ((off_t)offset < tam)
+                {
+                    size_t pedir = (size_t)std::min<off_t>((off_t)buf.size(), tam - (off_t)offset);
+                    ssize_t n = read(fd, buf.data(), pedir);
+                    if (n > 0)
+                    {
+                        offset += (uint64_t)n;
+                        pendiente.insert(pendiente.end(), buf.begin(), buf.begin() + n);
+                    }
+                    else if (n < 0 && errno == EINTR) continue;
+                    else break;
+                }
+            }
+        }
 
-    tapecap::TapeMeta m;
-    if (st->hdvParser.Latest(&m)) st->publicarMeta(m);
-    st->publicarStats(st->hdvParser.Stats());
-    return 0;
+        // El formato real se decide con los primeros bytes recibidos (dvgrab puede
+        // cambiar DV -> HDV si detecta HDV por AV/C).
+        if (!formatoConocido && pendiente.size() >= 4)
+        {
+            if (pendiente[0] == 0x1f && pendiente[1] == 0x07 && pendiente[2] == 0x00) useHdv = false;
+            else if (pendiente[0] == 0x47) useHdv = true;
+            formatoConocido = true;
+        }
+
+        if (useHdv)
+        {
+            size_t pos = 0;
+            while (pendiente.size() - pos >= 188)
+            {
+                const unsigned char *pkt = pendiente.data() + pos;
+                if (pkt[0] == 0x47)
+                {
+                    parser.Feed(pkt);
+                    if (vista) vista->empujar(pkt, 188);
+                    frames++;
+                }
+                pos += 188;
+            }
+            if (pos > 0) pendiente.erase(pendiente.begin(), pendiente.begin() + pos);
+            stats = parser.Stats();
+            hayStats = true;
+            pictures = stats.pictures;
+            tapecap::TapeMeta m;
+            if (parser.Latest(&m)) { meta = m; hayMeta = true; }
+        }
+        else
+        {
+            if (frameSize == 0 && pendiente.size() >= 4)
+            {
+                if (pendiente[0] == 0x1f && pendiente[1] == 0x07 && pendiente[2] == 0x00)
+                    frameSize = (pendiente[3] & 0x80) ? 144000 : 120000;
+                else if (pendiente.size() >= 144000)
+                    frameSize = 120000;
+            }
+            if (frameSize > 0)
+            {
+                size_t pos = 0;
+                while (pendiente.size() - pos >= frameSize)
+                {
+                    const unsigned char *fr = pendiente.data() + pos;
+                    if (vista) vista->empujar(fr, frameSize);
+                    tapecap::TapeMeta m;
+                    if (tapecap::DvParseFrame(fr, frameSize, &m)) { meta = m; hayMeta = true; }
+                    frames++;
+                    pos += frameSize;
+                }
+                if (pos > 0) pendiente.erase(pendiente.begin(), pendiente.begin() + pos);
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(*liveMtx);
+            live->bytes = offset;
+            live->frames = frames;
+            live->pictures = pictures;
+            live->frameSize = frameSize;
+            if (hayMeta) { live->meta = meta; live->hayMeta = true; }
+            if (hayStats)
+            {
+                live->stats = stats;
+                live->hayStats = true;
+                live->ccErrors = stats.ccErrors;
+                live->fps = stats.frameRate;
+                live->ancho = stats.width;
+                live->alto = stats.height;
+                live->hv = stats.haveVideo;
+                live->ha = stats.haveAudio;
+                live->hx = stats.haveAux;
+                live->hat = stats.audioStreamType;
+            }
+        }
+
+        if (parar->load())
+        {
+            off_t tam = (fd >= 0) ? lseek(fd, 0, SEEK_END) : 0;
+            if (fd < 0 || tam <= (off_t)offset) break;
+        }
+        usleep(50000);
+    }
+    if (fd >= 0) close(fd);
+}
+
+// ---------------------------------------------------------------------------
+// Búsqueda y unión de los archivos <base>-NNN.<ext> de dvgrab
+// ---------------------------------------------------------------------------
+static std::vector<std::string> listarFragmentos(const std::string &carpeta, const std::string &nombreBase)
+{
+    std::vector<std::string> r;
+    DIR *d = opendir(carpeta.c_str());
+    if (!d) return r;
+    const std::string pref = nombreBase + "-";
+    struct dirent *ent;
+    while ((ent = readdir(d)) != nullptr)
+    {
+        std::string n = ent->d_name;
+        if (n.size() > pref.size() && n.compare(0, pref.size(), pref) == 0)
+            r.push_back(carpeta + "/" + n);
+    }
+    closedir(d);
+    std::sort(r.begin(), r.end());
+    return r;
+}
+
+static bool concatenarArchivos(const std::vector<std::string> &partes, const std::string &destino,
+                                std::string *error)
+{
+    FILE *out = fopen(destino.c_str(), "wb");
+    if (!out)
+    {
+        if (error) *error = "No se pudo crear '" + destino + "': " + strerror(errno);
+        return false;
+    }
+    std::vector<unsigned char> buf(1024 * 1024);
+    for (size_t i = 0; i < partes.size(); i++)
+    {
+        FILE *in = fopen(partes[i].c_str(), "rb");
+        if (!in)
+        {
+            if (error) *error = "No se pudo leer '" + partes[i] + "': " + strerror(errno);
+            fclose(out);
+            return false;
+        }
+        size_t n;
+        while ((n = fread(buf.data(), 1, buf.size(), in)) > 0)
+        {
+            if (fwrite(buf.data(), 1, n, out) != n)
+            {
+                if (error) *error = "Error al escribir '" + destino + "'";
+                fclose(in);
+                fclose(out);
+                return false;
+            }
+        }
+        fclose(in);
+    }
+    fflush(out);
+    fsync(fileno(out));
+    fclose(out);
+    return true;
+}
+
+static std::string unirArgumentos(const std::vector<std::string> &args)
+{
+    std::string s;
+    for (size_t i = 0; i < args.size(); i++) { if (i) s += " "; s += args[i]; }
+    return s;
 }
 
 } // namespace
@@ -334,7 +555,10 @@ static int cbMpegLinux(unsigned char *data, int len, unsigned int dropped, void 
 // ---------------------------------------------------------------------------
 // Motor
 // ---------------------------------------------------------------------------
-Motor::Motor() {}
+Motor::Motor()
+{
+    signal(SIGPIPE, SIG_IGN);   // escribir a la tubería de dvgrab si ya terminó no debe matar la app
+}
 Motor::~Motor()
 {
     pedir_parar_.store(true);
@@ -382,22 +606,25 @@ std::vector<InfoDispositivo> Motor::listar_dispositivos()
 {
     std::vector<InfoDispositivo> res;
     std::lock_guard<std::mutex> hw(hw_mtx_);
-    raw1394handle_t h = abrirPuerto(0);
-    if (!h) return res;
-    std::vector<NodoFW> nodos = enumerarNodos(h, 0);
-    for (size_t i = 0; i < nodos.size(); i++)
+    const std::vector<std::pair<int, std::string>> puertos = listarPuertosFireWire();
+    for (size_t i = 0; i < puertos.size(); i++)
     {
-        InfoDispositivo info;
-        info.guid = nodos[i].guid;
-        info.nombre = nodos[i].nombre;
-        info.fabricante = nodos[i].fabricante;
-        info.formato_capacidad = "DV/HDV";
-        info.subunidad_cinta = nodos[i].tiene_vcr;
-        info.conectada = true;
-        info.soporta_fcp = true;
-        res.push_back(info);
+        std::vector<NodoFW> nodos = enumerarNodosEnPuerto(puertos[i].first, puertos[i].second);
+        for (size_t k = 0; k < nodos.size(); k++)
+        {
+            InfoDispositivo info;
+            info.guid = nodos[k].guid;
+            info.nombre = nodos[k].nombre;
+            info.fabricante = nodos[k].fabricante;
+            info.formato_capacidad = "DV/HDV";
+            info.subunidad_cinta = nodos[k].tiene_vcr;
+            info.conectada = true;
+            info.soporta_fcp = true;
+            info.puerto_firewire = nodos[k].puerto;
+            info.ruta_dispositivo = nodos[k].rutaPuerto;
+            res.push_back(info);
+        }
     }
-    raw1394_destroy_handle(h);
     return res;
 }
 
@@ -411,22 +638,14 @@ bool Motor::consultar_dispositivo(uint64_t guid, InfoDispositivo *out, std::stri
         return false;
     }
 
-    raw1394handle_t h = abrirPuerto(0);
-    if (!h)
-    {
-        if (error) *error = "No se pudo abrir el FireWire (/dev/fw0). Comprueba el cable, el módulo firewire-ohci y los permisos del grupo video.";
-        return false;
-    }
-
-    std::vector<NodoFW> nodos = enumerarNodos(h, 0);
+    std::vector<NodoFW> nodos = enumerarTodosLosNodos(-1);
     const int idx = elegirNodo(nodos, guid);
     if (idx < 0)
     {
-        raw1394_destroy_handle(h);
-        if (error) *error = "No se encontró ninguna cámara/grabadora AV/C en el bus FireWire.";
+        if (error) *error = "No se encontró ninguna cámara/grabadora AV/C por FireWire. Comprueba /dev/fw*, firewire-ohci y el grupo video.";
         return false;
     }
-    const NodoFW &nodo = nodos[idx];
+    const NodoFW &nodo = nodos[(size_t)idx];
 
     out->guid = nodo.guid;
     out->nombre = nodo.nombre;
@@ -435,21 +654,28 @@ bool Motor::consultar_dispositivo(uint64_t guid, InfoDispositivo *out, std::stri
     out->subunidad_cinta = nodo.tiene_vcr;
     out->conectada = true;
     out->soporta_fcp = true;
+    out->puerto_firewire = nodo.puerto;
+    out->ruta_dispositivo = nodo.rutaPuerto;
     out->info_ok = true;
     out->timecode = "--:--:--:--";
     out->detalle.clear();
 
+    raw1394handle_t h = raw1394_new_handle_on_port(nodo.puerto);
+    if (!h)
+    {
+        if (error) *error = "No se pudo abrir " + nodo.rutaPuerto + ".";
+        return false;
+    }
     bool consultado = false;
     bool esHdv = detectarHdv(h, (nodeid_t)nodo.nodo, &consultado);
     if (consultado)
         out->formato_actual = esHdv ? FORMATO_HDV : FORMATO_DV;
     else
         out->formato_actual = FORMATO_AUTO;
-
     out->estado_transporte = leerEstadoTransporte(h, (nodeid_t)nodo.nodo);
+    raw1394_destroy_handle(h);
     if (!consultado)
         out->detalle = "La cámara no respondió a la consulta de formato; elige DV o HDV manualmente.";
-    raw1394_destroy_handle(h);
     return true;
 }
 
@@ -466,36 +692,36 @@ bool Motor::comando_transporte(const std::string &comando, uint64_t guid, std::s
     for (size_t i = 0; i < cmd.size(); i++)
         if (cmd[i] >= 'A' && cmd[i] <= 'Z') cmd[i] = (char)(cmd[i] - 'A' + 'a');
 
-    raw1394handle_t h = abrirPuerto(0);
-    if (!h)
-    {
-        if (error) *error = "No se pudo abrir el FireWire (/dev/fw0).";
-        return false;
-    }
-    std::vector<NodoFW> nodos = enumerarNodos(h, 0);
+    std::vector<NodoFW> nodos = enumerarTodosLosNodos(-1);
     const int idx = elegirNodo(nodos, guid);
     if (idx < 0)
     {
-        raw1394_destroy_handle(h);
         if (error) *error = "No se encontró ninguna cámara/grabadora AV/C por FireWire.";
         return false;
     }
-    const nodeid_t nodo = (nodeid_t)nodos[idx].nodo;
+    const NodoFW &nodo = nodos[(size_t)idx];
+    raw1394handle_t h = raw1394_new_handle_on_port(nodo.puerto);
+    if (!h)
+    {
+        if (error) *error = "No se pudo abrir " + nodo.rutaPuerto + ".";
+        return false;
+    }
 
     bool ok = false;
     std::string detalle;
+    const nodeid_t nf = (nodeid_t)nodo.nodo;
     if (cmd == "play" || cmd == "reproducir")
-        ok = enviarControl(h, nodo, kCtlVcr | AVC1394_VCR_COMMAND_PLAY | AVC1394_VCR_OPERAND_PLAY_FORWARD, &detalle);
+        ok = enviarControl(h, nf, kCtlVcr | AVC1394_VCR_COMMAND_PLAY | AVC1394_VCR_OPERAND_PLAY_FORWARD, &detalle);
     else if (cmd == "atras" || cmd == "reversa" || cmd == "reverse")
-        ok = enviarControl(h, nodo, kCtlVcr | AVC1394_VCR_COMMAND_PLAY | AVC1394_VCR_OPERAND_PLAY_REVERSE, &detalle);
+        ok = enviarControl(h, nf, kCtlVcr | AVC1394_VCR_COMMAND_PLAY | AVC1394_VCR_OPERAND_PLAY_REVERSE, &detalle);
     else if (cmd == "stop" || cmd == "parar" || cmd == "detener")
-        ok = enviarStop(h, nodo, &detalle);
+        ok = enviarControl(h, nf, kCtlVcr | AVC1394_VCR_COMMAND_WIND | AVC1394_VCR_OPERAND_WIND_STOP, &detalle);
     else if (cmd == "pausa" || cmd == "pause")
-        ok = enviarPausa(h, nodo, &detalle);
+        ok = enviarPausa(h, nf, &detalle);
     else if (cmd == "rebobinar" || cmd == "rew" || cmd == "rewind")
-        ok = enviarControl(h, nodo, kCtlVcr | AVC1394_VCR_COMMAND_WIND | AVC1394_VCR_OPERAND_WIND_REWIND, &detalle);
+        ok = enviarControl(h, nf, kCtlVcr | AVC1394_VCR_COMMAND_WIND | AVC1394_VCR_OPERAND_WIND_REWIND, &detalle);
     else if (cmd == "adelantar" || cmd == "ff" || cmd == "fastforward")
-        ok = enviarControl(h, nodo, kCtlVcr | AVC1394_VCR_COMMAND_WIND | AVC1394_VCR_OPERAND_WIND_FAST_FORWARD, &detalle);
+        ok = enviarControl(h, nf, kCtlVcr | AVC1394_VCR_COMMAND_WIND | AVC1394_VCR_OPERAND_WIND_FAST_FORWARD, &detalle);
     else
     {
         detalle = "Comando de transporte desconocido: " + comando;
@@ -544,37 +770,10 @@ bool Motor::ejecutar_captura(const OpcionesMotor &op, std::string *errorSalida)
         e.etiqueta = op.etiqueta;
         estado_ = e;
     }
-    log("Buscando cámara/grabadora FireWire (libraw1394, puerto " + std::to_string(op.puerto_firewire) + ")…");
-
-    raw1394handle_t hIso = nullptr;
-    raw1394handle_t hAvc = nullptr;
-    iec61883_dv_fb_t dv = nullptr;
-    iec61883_mpeg2_t mpeg = nullptr;
-    bool conectadoCmp = false;
-    int canal = -1, oplug = -1, iplug = -1, bandwidth = -1;
-    nodeid_t nodoCmp = 0;
-    FILE *out = nullptr;
-    VistaPrevia vista;
-    bool vistaActiva = false;
-    std::string part;
-    SesionLinux sesion;
-    sesion.parar = &pedir_parar_;
+    log("Buscando cámara/grabadora FireWire y dvgrab…");
 
     auto fallar = [&](const std::string &msg) -> bool
     {
-        if (dv) { iec61883_dv_fb_close(dv); dv = nullptr; }
-        if (mpeg) { iec61883_mpeg2_close(mpeg); mpeg = nullptr; }
-        if (out) { fclose(out); out = nullptr; }
-        if (vistaActiva) { vista.detener(); vistaActiva = false; }
-        if (conectadoCmp && hIso)
-        {
-            iec61883_cmp_disconnect(hIso, nodoCmp, oplug, raw1394_get_local_id(hIso),
-                                     iplug, (unsigned)canal, (unsigned)bandwidth);
-            conectadoCmp = false;
-        }
-        if (hAvc) { raw1394_destroy_handle(hAvc); hAvc = nullptr; }
-        if (hIso) { raw1394_destroy_handle(hIso); hIso = nullptr; }
-        if (!part.empty() && sesion.bytes.load() == 0) remove(part.c_str());
         {
             std::lock_guard<std::mutex> lk(estado_mtx_);
             estado_.fase = "error";
@@ -589,34 +788,53 @@ bool Motor::ejecutar_captura(const OpcionesMotor &op, std::string *errorSalida)
         return false;
     };
 
-    hIso = abrirPuerto(op.puerto_firewire);
-    if (!hIso)
-        return fallar("No se pudo abrir el FireWire (/dev/fw0). Comprueba el cable, el módulo firewire-ohci y que tu usuario esté en el grupo video.");
-    hAvc = abrirPuerto(op.puerto_firewire);
-    if (!hAvc)
-        return fallar("No se pudo abrir un segundo handle AV/C de FireWire.");
+    const std::string dvgrabPath = buscarEjecutable("dvgrab", "TAPEPRESERVE_DVGRAB");
+    if (dvgrabPath.empty())
+        return fallar("No se encontró dvgrab. Instálalo con: sudo apt install dvgrab");
 
-    std::vector<NodoFW> nodos = enumerarNodos(hIso, op.puerto_firewire);
+    // Comprobación de la versión y de las opciones que se van a usar.
+    const std::string version = limpiarTexto(capturarSalida(dvgrabPath, { "-v" }));
+    const std::string ayuda = capturarSalida(dvgrabPath, { "--help" });
+    log("dvgrab: " + (version.empty() ? std::string("(sin salida de dvgrab -v)") : version));
+    if (ayuda.find("-interactive") == std::string::npos ||
+        ayuda.find("-format") == std::string::npos ||
+        ayuda.find("-size") == std::string::npos)
+    {
+        std::string muestra = ayuda.substr(0, 700);
+        return fallar("La versión instalada de dvgrab no anuncia las opciones necesarias (-interactive, -format, -size). Salida de dvgrab --help: " + muestra);
+    }
+    const bool soportaCard = (ayuda.find("-card") != std::string::npos);
+    const bool soportaGuid = (ayuda.find("-guid") != std::string::npos);
+
+    // Buscar la cámara en cualquier /dev/fw* (puerto 0, 1, ...)
+    std::vector<NodoFW> nodos = enumerarTodosLosNodos(op.puerto_firewire);
     const int idxNodo = elegirNodo(nodos, op.guid);
     if (idxNodo < 0)
-        return fallar("No se encontró ninguna cámara/grabadora DV/HDV por FireWire.");
-    const NodoFW &nodo = nodos[(size_t)idxNodo];
-    const nodeid_t nodoFisico = (nodeid_t)nodo.nodo;
-
+        return fallar("No se encontró ninguna cámara/grabadora AV/C por FireWire. Revisa /dev/fw*, el módulo firewire-ohci y el grupo video.");
+    const NodoFW nodo = nodos[(size_t)idxNodo];
     const std::string deviceLabel = nodo.nombre;
     const std::string guidStr = guidHex(nodo.guid);
-    log("Cámara: " + deviceLabel + " (" + guidStr + ")");
+    log("Cámara: " + deviceLabel + " (" + nodo.fabricante + ", " + nodo.rutaPuerto +
+        ", puerto " + std::to_string(nodo.puerto) + ", GUID " + guidStr + ")");
+    if (!soportaCard && nodo.puerto != 0)
+        return fallar("dvgrab no soporta -card y la cámara está en " + nodo.rutaPuerto + ". Actualiza dvgrab.");
 
     // Formato
     Formato formato = op.formato;
     if (formato == FORMATO_AUTO)
     {
+        raw1394handle_t h = raw1394_new_handle_on_port(nodo.puerto);
         bool consultado = false;
-        bool esHdv = detectarHdv(hAvc, nodoFisico, &consultado);
+        bool esHdv = false;
+        if (h)
+        {
+            esHdv = detectarHdv(h, (nodeid_t)nodo.nodo, &consultado);
+            raw1394_destroy_handle(h);
+        }
         if (consultado)
         {
             formato = esHdv ? FORMATO_HDV : FORMATO_DV;
-            log(std::string("Formato detectado por AV/C (modo de señal de salida): ") + (esHdv ? "HDV" : "DV/Digital8"));
+            log(std::string("Formato detectado por AV/C: ") + (esHdv ? "HDV" : "DV/Digital8"));
         }
         else
         {
@@ -633,44 +851,49 @@ bool Motor::ejecutar_captura(const OpcionesMotor &op, std::string *errorSalida)
     }
     log(std::string("Formato a capturar: ") + (useHdv ? "HDV (MPEG-2 TS bruto → .m2t)" : "DV/Digital8 (DIF bruto → .dv)"));
 
-    // Carpeta y archivo maestro
+    // Espacio libre antes de empezar
+    unsigned long long libreAntes = 0;
+    const bool hayLibreAntes = libreEnRuta(op.destino, &libreAntes, nullptr);
+    if (hayLibreAntes)
+    {
+        log("Espacio libre en destino: " + humanSize(libreAntes));
+        if (libreAntes < (unsigned long long)(1024ULL * 1024 * 1024))
+            return fallar("No hay espacio suficiente en el destino (" + humanSize(libreAntes) +
+                           " libres). Se necesita al menos 1 GB.");
+        if (libreAntes < (unsigned long long)(15ULL * 1024 * 1024 * 1024))
+            log("Aviso: quedan menos de 15 GB libres; una cinta completa puede no caber.");
+    }
+
+    // Carpeta única: nunca se sobrescribe una captura existente
     const std::string etiqueta = op.etiqueta.empty() ? std::string("Cinta") : op.etiqueta;
     const std::string etiquetaSegura = sanitizarEtiqueta(etiqueta);
     const std::string ts = fechaCompactaLocal();
-    const std::string base = etiquetaSegura + "_" + ts;
-    std::string carpeta = op.destino + "/" + base;
-    for (int n = 2; existeDirectorio(carpeta); n++)
-        carpeta = op.destino + "/" + base + "_" + std::to_string(n);
+    const std::string baseNombre = etiquetaSegura + "_" + ts;
+    std::string carpeta = op.destino + "/" + baseNombre;
+    for (int n = 2; existeDirectorio(carpeta) || existeArchivo(carpeta); n++)
+        carpeta = op.destino + "/" + baseNombre + "_" + std::to_string(n);
 
     std::string errDir;
     if (!crearDirectorios(carpeta + "/maestro", &errDir) || !crearDirectorios(carpeta + "/escenas", &errDir))
         return fallar("No se pudo crear la carpeta de salida: " + errDir);
 
     const std::string ext = useHdv ? ".m2t" : ".dv";
-    const std::string maestro = carpeta + "/maestro/MAESTRO_" + etiquetaSegura + "_" + ts + ext;
-    part = maestro + ".part";
-
-    unsigned long long libreAntes = 0;
-    bool hayLibreAntes = libreEnRuta(carpeta, &libreAntes, nullptr);
-    if (hayLibreAntes && libreAntes < (unsigned long long)(600ULL * 1024 * 1024))
-        log("Aviso: queda poco espacio libre en el destino (" + humanSize(libreAntes) + ").");
-
-    out = fopen(part.c_str(), "wb");
-    if (!out)
-        return fallar("No se pudo crear el archivo de captura: " + std::string(strerror(errno)));
-    static char ioBuffer[4 * 1024 * 1024];
-    setvbuf(out, ioBuffer, _IOFBF, sizeof(ioBuffer));
-    fcntl(fileno(out), F_SETFD, FD_CLOEXEC);
-    sesion.out = out;
+    const std::string nombreMaestroBase = "MAESTRO_" + etiquetaSegura + "_" + ts;
+    const std::string baseRuta = carpeta + "/maestro/" + nombreMaestroBase;
+    std::string maestro = baseRuta + ext;
+    if (existeArchivo(maestro))
+        return fallar("Ya existe el maestro '" + maestro + "'; no se sobrescribe.");
 
     {
         std::lock_guard<std::mutex> lk(estado_mtx_);
         estado_.ruta_maestro = maestro;
-        estado_.ruta_maestro_parcial = part;
+        estado_.ruta_maestro_parcial = baseRuta + "-001" + ext;
         estado_.carpeta_cinta = carpeta;
     }
 
-    // Vista previa opcional
+    // Vista previa opcional, alimentada desde el archivo en crecimiento
+    VistaPrevia vista;
+    bool vistaActiva = false;
     if (op.vista_previa)
     {
         std::function<void(const unsigned char *, size_t)> cb;
@@ -682,7 +905,7 @@ bool Motor::ejecutar_captura(const OpcionesMotor &op, std::string *errorSalida)
         {
             std::string ferr;
             vistaActiva = vista.iniciar(op.ruta_ffmpeg, useHdv, cb, &ferr);
-            if (vistaActiva) log("Vista previa activa (proceso ffmpeg aparte).");
+            if (vistaActiva) log("Vista previa activa (se alimenta del maestro en crecimiento).");
             else              log("Vista previa no disponible: " + ferr);
         }
         else
@@ -694,254 +917,417 @@ bool Motor::ejecutar_captura(const OpcionesMotor &op, std::string *errorSalida)
         std::lock_guard<std::mutex> lk(estado_mtx_);
         estado_.preview_activa = vistaActiva;
     }
-    sesion.vista = vistaActiva ? &vista : nullptr;
-    sesion.isHdv = useHdv;
 
-    // Conexión CMP (canal isócrono + ancho de banda)
-    const nodeid_t localId = raw1394_get_local_id(hIso);
-    nodoCmp = (nodeid_t)((localId & ~0x3f) | nodoFisico);
-    canal = iec61883_cmp_connect(hIso, nodoCmp, &oplug, localId, &iplug, &bandwidth);
-    if (canal >= 0)
-    {
-        conectadoCmp = true;
-        log("Conexión isócrona establecida (CMP) en el canal " + std::to_string(canal) + ".");
-    }
-    else
-    {
-        canal = 63;
-        log("Aviso: no se pudo establecer la conexión CMP; se intenta el canal broadcast 63.");
-    }
+    // Argumentos de dvgrab
+    tp::dvgrab::Opciones dop;
+    dop.puerto = soportaCard ? nodo.puerto : -1;
+    dop.guid = soportaGuid ? nodo.guid : 0;
+    dop.hdv = useHdv;
+    dop.base = baseRuta;
+    const std::vector<std::string> args = tp::dvgrab::construirArgumentos(dop);
+    std::vector<std::string> todos;
+    todos.push_back(dvgrabPath);
+    todos.insert(todos.end(), args.begin(), args.end());
+    std::vector<char *> argv;
+    for (size_t i = 0; i < todos.size(); i++) argv.push_back(const_cast<char *>(todos[i].c_str()));
+    argv.push_back(nullptr);
+    log("Ejecutando: " + unirArgumentos(todos));
 
-    // Receptor
-    if (useHdv)
+    int inPipe[2] = { -1, -1 };
+    int outPipe[2] = { -1, -1 };
+    if (pipe(inPipe) != 0 || pipe(outPipe) != 0)
     {
-        mpeg = iec61883_mpeg2_recv_init(hIso, cbMpegLinux, &sesion);
-        if (!mpeg)
-            return fallar("No se pudo inicializar el receptor MPEG-2 TS (libiec61883).");
-        if (iec61883_mpeg2_recv_start(mpeg, canal) < 0)
-            return fallar("No se pudo iniciar la recepción HDV en el canal " + std::to_string(canal) + ".");
-    }
-    else
-    {
-        dv = iec61883_dv_fb_init(hIso, cbDvLinux, &sesion);
-        if (!dv)
-            return fallar("No se pudo inicializar el receptor DV (libiec61883).");
-        if (iec61883_dv_fb_start(dv, canal) < 0)
-            return fallar("No se pudo iniciar la recepción DV en el canal " + std::to_string(canal) + ".");
+        if (inPipe[0] >= 0) { close(inPipe[0]); close(inPipe[1]); }
+        if (outPipe[0] >= 0) { close(outPipe[0]); close(outPipe[1]); }
+        vista.detener();
+        return fallar("No se pudieron crear las tuberías para dvgrab.");
     }
 
+    pid_t pid = fork();
+    if (pid < 0)
     {
-        std::string det;
-        if (!enviarPlay(hAvc, nodoFisico, &det))
-            log("Aviso: la cámara no aceptó PLAY (" + det + "). Pulsa PLAY en la cámara.");
+        close(inPipe[0]); close(inPipe[1]);
+        close(outPipe[0]); close(outPipe[1]);
+        vista.detener();
+        return fallar("No se pudo crear el proceso dvgrab.");
     }
+    if (pid == 0)
+    {
+        dup2(inPipe[0], STDIN_FILENO);
+        dup2(outPipe[1], STDOUT_FILENO);
+        dup2(outPipe[1], STDERR_FILENO);
+        close(inPipe[0]); close(inPipe[1]);
+        close(outPipe[0]); close(outPipe[1]);
+        execv(dvgrabPath.c_str(), argv.data());
+        _exit(127);
+    }
+    close(inPipe[0]);
+    close(outPipe[1]);
+    const int fdEscritura = inPipe[1];
+    const int fdLectura = outPipe[0];
 
-    log("Capturando… pulsa «Detener» para terminar la cinta.");
+    std::atomic<bool> dvgrabListo{false};
+    std::atomic<uint64_t> dvgrabPerdidos{0};
+    std::atomic<uint64_t> dvgrabDanados{0};
+    std::mutex salidaMtx;
+    std::string ultimoErrorDvgrab;
+
+    // Hilo que lee la salida de dvgrab
+    std::thread hiloSalida([&]()
+    {
+        char buf[1024];
+        std::string acum;
+        ssize_t n;
+        while (true)
+        {
+            n = read(fdLectura, buf, sizeof(buf));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            for (ssize_t i = 0; i < n; i++)
+            {
+                const char c = buf[i];
+                if (c == '\n' || c == '\r')
+                {
+                    if (!acum.empty())
+                    {
+                        tp::dvgrab::Linea l = tp::dvgrab::interpretarLinea(acum);
+                        acum.clear();
+                        if (l.texto.empty()) continue;
+                        if (l.esAdvertenciaPerdidos)
+                        {
+                            dvgrabPerdidos.fetch_add(l.perdidos);
+                            log("dvgrab: " + l.texto);
+                        }
+                        else if (l.esAdvertenciaDanados)
+                        {
+                            dvgrabDanados.fetch_add(l.danados);
+                            log("dvgrab: " + l.texto);
+                        }
+                        else if (l.esEstadoFinal)
+                        {
+                            log("dvgrab: " + l.texto);
+                        }
+                        else if (l.esError)
+                        {
+                            {
+                                std::lock_guard<std::mutex> lk(salidaMtx);
+                                ultimoErrorDvgrab = l.texto;
+                            }
+                            log("dvgrab: " + l.texto);
+                        }
+                        else if (l.texto.find("Going interactive") != std::string::npos)
+                        {
+                            dvgrabListo.store(true);
+                            log("dvgrab listo (modo interactivo).");
+                        }
+                        else if (l.texto.find("Capture Started") != std::string::npos ||
+                                 l.texto.find("Capture Stopped") != std::string::npos ||
+                                 l.texto.find("frame dropped") != std::string::npos ||
+                                 l.texto.find("damaged frame") != std::string::npos ||
+                                 l.texto.find("buffer underrun") != std::string::npos ||
+                                 l.texto.find("Warning:") != std::string::npos)
+                        {
+                            log("dvgrab: " + l.texto);
+                        }
+                        else if (l.texto[0] == '"' && l.texto.find(" sec") != std::string::npos)
+                        {
+                            // Línea de estado interactivo de dvgrab (se repite 8 veces por segundo).
+                        }
+                        else
+                        {
+                            log("dvgrab: " + l.texto);
+                        }
+                    }
+                }
+                else if ((unsigned char)c >= 0x20 || c == '\t')
+                {
+                    acum += c;
+                    if (acum.size() > 2000) acum.clear();
+                }
+            }
+        }
+    });
+
+    // Hilo que lee el maestro en crecimiento
+    LiveDatos live;
+    std::mutex liveMtx;
+    std::atomic<bool> tailParar{false};
+    const std::string rutaArchivoEsperada = baseRuta + "-001" + ext;
+    const std::string carpetaMaestro = carpeta + "/maestro";
+    std::thread hiloArchivo(hiloLecturaArchivo, carpetaMaestro, nombreMaestroBase, rutaArchivoEsperada,
+                             useHdv, vistaActiva ? &vista : nullptr, &live, &liveMtx, &tailParar);
+
+    int estadoHijo = 0;
+    bool hijoTerminado = false;
+
+    // Esperar brevemente a que dvgrab entre en modo interactivo y mandar 'c' (capturar)
+    for (int i = 0; i < 40 && !dvgrabListo.load(); i++)
+    {
+        if (waitpid(pid, &estadoHijo, WNOHANG) == pid) { hijoTerminado = true; break; }
+        usleep(50 * 1000);
+    }
+    if (!hijoTerminado)
+    {
+        const char c = 'c';
+        if (write(fdEscritura, &c, 1) == 1)
+            log("Captura iniciada con dvgrab (tecla 'c').");
+        else
+            log("Aviso: no se pudo enviar la tecla 'c' a dvgrab.");
+    }
 
     const double inicioMono = nowMono();
     const std::string inicioIso = fechaIsoLocal();
-    bool pausado = false;
     double ultimaActualizacion = -1.0;
-    std::string motivo = "detenida por el usuario";
-    const int fdIso = raw1394_get_fd(hIso);
+    bool paradaEnviada = false, sigintEnviada = false, sigtermEnviada = false, sigkillEnviada = false;
+    bool pausado = false;
+    double paradaMono = 0.0;
+    std::string motivoParada;
 
-    while (true)
+    while (!hijoTerminado)
     {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(fdIso, &rfds);
-        struct timeval tv;
-        tv.tv_sec = 0;
-        tv.tv_usec = 20000;   // 20 ms
-        const int sel = select(fdIso + 1, &rfds, nullptr, nullptr, &tv);
-        if (sel > 0 && FD_ISSET(fdIso, &rfds))
+        if (waitpid(pid, &estadoHijo, WNOHANG) == pid) { hijoTerminado = true; break; }
+
+        if (pedir_parar_.load() && !paradaEnviada)
         {
-            const int rr = raw1394_loop_iterate(hIso);
-            if (rr < 0 && errno != EINTR)
+            paradaEnviada = true;
+            paradaMono = nowMono();
+            if (motivoParada.empty()) motivoParada = "detenida por el usuario";
+            uint64_t b = 0;
             {
-                motivo = "error en el bus FireWire";
+                std::lock_guard<std::mutex> lk(liveMtx);
+                b = live.bytes;
+            }
+            if (b > 0)
+            {
+                const char q = 'q';
+                if (write(fdEscritura, &q, 1) == 1)
+                    log("Pidiendo a dvgrab que cierre el archivo maestro (tecla 'q')…");
+                else
+                    log("Aviso: no se pudo enviar la tecla 'q' a dvgrab; se enviará SIGINT.");
+            }
+            else
+            {
+                log("Deteniendo dvgrab antes de recibir datos…");
+            }
+            if (b == 0)
+            {
+                kill(pid, SIGINT);
+                sigintEnviada = true;
+            }
+        }
+
+        if (paradaEnviada)
+        {
+            const double espera = nowMono() - paradaMono;
+            if (espera > 3.0 && !sigintEnviada)
+            {
+                kill(pid, SIGINT);
+                sigintEnviada = true;
+                log("dvgrab no cerró en 3 s; se envía SIGINT.");
+            }
+            if (espera > 6.0 && !sigtermEnviada)
+            {
+                kill(pid, SIGTERM);
+                sigtermEnviada = true;
+                log("dvgrab no cerró en 6 s; se envía SIGTERM.");
+            }
+            if (espera > 9.0 && !sigkillEnviada)
+            {
+                kill(pid, SIGKILL);
+                sigkillEnviada = true;
+                log("dvgrab no cerró en 9 s; se envía SIGKILL.");
+            }
+            if (espera > 12.0)
+            {
+                log("ERROR: dvgrab no terminó tras 12 s.");
                 break;
             }
         }
 
-        const double ahora = nowMono();
-        const double transcurrido = ahora - inicioMono;
-
-        if (pedir_parar_.load())
-        {
-            motivo = sesion.writeError.load() ? "error de escritura" : "detenida por el usuario";
-            break;
-        }
-        if (op.duracion_max_s > 0 && transcurrido >= (double)op.duracion_max_s)
-        {
-            motivo = "duración máxima alcanzada";
-            break;
-        }
-
+        // Pausa / reanudar a través del propio dvgrab (teclas documentadas 'k' y 'p').
         const int ord = orden_.exchange(0);
         if (ord == 1)
         {
-            std::string det;
-            if (enviarPausa(hAvc, nodoFisico, &det))
+            const char k = 'k';
+            if (write(fdEscritura, &k, 1) == 1)
             {
                 pausado = true;
-                log("Cinta en pausa (la captura continúa; al reanudar puede haber un salto de timecode).");
+                log("Pausa enviada a dvgrab (tecla 'k').");
             }
             else
             {
-                log("La cámara no aceptó la pausa (" + det + ").");
+                log("Aviso: no se pudo enviar la pausa a dvgrab.");
             }
         }
         else if (ord == 2)
         {
-            std::string det;
-            if (enviarPlay(hAvc, nodoFisico, &det))
+            const char pp = 'p';
+            if (write(fdEscritura, &pp, 1) == 1)
             {
                 pausado = false;
-                log("Reproducción reanudada.");
+                log("Reproducción enviada a dvgrab (tecla 'p').");
             }
             else
             {
-                log("La cámara no aceptó reanudar la reproducción (" + det + ").");
+                log("Aviso: no se pudo enviar la reproducción a dvgrab.");
             }
         }
 
+        const double ahora = nowMono();
         if (ahora - ultimaActualizacion >= 0.2)
         {
             ultimaActualizacion = ahora;
-
-            tapecap::TapeMeta meta;
-            bool hayMeta = false;
-            tapecap::HdvStats hs;
-            bool hayStats = false;
+            LiveDatos ld;
             {
-                std::lock_guard<std::mutex> lk(sesion.metaMutex);
-                hayMeta = sesion.haveLatestMeta;
-                if (hayMeta) meta = sesion.latestMeta;
-                hayStats = sesion.haveHdvStats;
-                if (hayStats) hs = sesion.hdvStats;
+                std::lock_guard<std::mutex> lk(liveMtx);
+                ld = live;
             }
-
-            const uint64_t bytes = sesion.bytes.load();
-            const uint64_t frames = sesion.frames.load();
-            const uint64_t dropped = sesion.dropped.load();
-            const uint64_t hdvDropped = sesion.hdvDropped.load();
-            double fps = 0.0, dur = 0.0;
-            int w = 0, h = 0, hat = 0;
-            uint64_t pics = 0, cc = 0;
-            bool hv = false, ha = false, hx = false;
+            const uint64_t perd = dvgrabPerdidos.load();
+            const uint64_t dan = dvgrabDanados.load();
+            double dur = 0.0;
             if (useHdv)
             {
-                if (hayStats)
-                {
-                    pics = hs.pictures; fps = hs.frameRate; w = hs.width; h = hs.height;
-                    hv = hs.haveVideo; ha = hs.haveAudio; hx = hs.haveAux; hat = hs.audioStreamType;
-                    cc = hs.ccErrors;
-                    if (hs.haveSeq && hs.frameRate > 0) dur = (double)hs.pictures / hs.frameRate;
-                }
+                if (ld.hayStats && ld.stats.haveSeq && ld.stats.frameRate > 0)
+                    dur = (double)ld.stats.pictures / ld.stats.frameRate;
             }
             else
             {
-                const size_t fl = sesion.ultimoFrameLen.load();
-                const bool pal = (fl == 144000);
-                fps = pal ? 25.0 : (30000.0 / 1001.0);
-                dur = (double)frames / fps;
-                w = 720; h = pal ? 576 : 480;
+                const double fps = (ld.frameSize == 144000) ? 25.0 : (30000.0 / 1001.0);
+                dur = (double)ld.frames / fps;
             }
-
             unsigned long long libre = 0;
             const bool hayLibre = libreEnRuta(carpeta, &libre, nullptr);
             if (hayLibre && libre < (unsigned long long)(256ULL * 1024 * 1024))
             {
-                motivo = "espacio en disco insuficiente";
+                motivoParada = "espacio en disco insuficiente";
                 log("Aviso: queda menos de 256 MB libres; se detiene la captura de forma segura.");
-                break;
+                pedir_parar_.store(true);
             }
 
+            const double transcurrido = ahora - inicioMono;
+            const uint64_t bytes = ld.bytes;
             actualizar([&](EstadoMotor &e)
             {
                 e.bytes = bytes;
-                e.frames = frames;
-                e.pictures = pics;
-                e.dropped = dropped;
+                e.frames = ld.frames;
+                e.pictures = ld.pictures;
+                e.dropped = perd + dan;
                 e.wrong_mode = 0;
-                e.cc_errors = cc;
+                e.cc_errors = ld.ccErrors;
                 e.duracion_s = dur;
                 e.velocidad_mb_s = transcurrido > 0.2 ? (double)bytes / transcurrido / 1e6 : 0.0;
                 e.pausado = pausado;
                 e.preview_activa = vistaActiva;
                 e.preview_dropped = vista.descartados();
-                e.fps = fps; e.ancho = w; e.alto = h;
-                e.hdv_video = hv; e.hdv_audio = ha; e.hdv_aux = hx; e.hdv_audio_type = hat;
-                if (hayMeta)
+                e.fps = ld.fps;
+                e.ancho = ld.ancho;
+                e.alto = ld.alto;
+                e.hdv_video = ld.hv;
+                e.hdv_audio = ld.ha;
+                e.hdv_aux = ld.hx;
+                e.hdv_audio_type = ld.hat;
+                if (ld.hayMeta)
                 {
-                    e.timecode = metaTimecode(meta);
-                    e.fecha_hora = metaFecha(meta);
+                    e.timecode = metaTimecode(ld.meta);
+                    e.fecha_hora = metaFecha(ld.meta);
                 }
                 if (hayLibre) { e.libre_bytes = libre; e.libre_ok = true; }
             });
-            (void)hdvDropped;
         }
+        usleep(30000);
     }
 
-    // Cierre ordenado
-    if (dv) { iec61883_dv_fb_close(dv); dv = nullptr; }
-    if (mpeg) { iec61883_mpeg2_close(mpeg); mpeg = nullptr; }
-    if (op.control) { std::string d; enviarStop(hAvc, nodoFisico, &d); }
-    if (conectadoCmp)
-    {
-        iec61883_cmp_disconnect(hIso, nodoCmp, oplug, raw1394_get_local_id(hIso),
-                                 iplug, (unsigned)canal, (unsigned)bandwidth);
-        conectadoCmp = false;
-    }
-    if (hAvc) { raw1394_destroy_handle(hAvc); hAvc = nullptr; }
-    if (hIso) { raw1394_destroy_handle(hIso); hIso = nullptr; }
-
-    fflush(out);
-    fsync(fileno(out));
-    fclose(out);
-    out = nullptr;
+    // Cerrar tuberías y esperar a los hilos
+    close(fdEscritura);
+    tailParar.store(true);
+    hiloArchivo.join();
+    hiloSalida.join();
+    close(fdLectura);
     vista.detener();
     vistaActiva = false;
     actualizar([](EstadoMotor &e) { e.preview_activa = false; });
 
-    const uint64_t bytes = sesion.bytes.load();
-    const uint64_t frames = sesion.frames.load();
-    const uint64_t dropped = sesion.dropped.load();
-    const uint64_t hdvDropped = sesion.hdvDropped.load();
+    const int codigoSalida = WIFEXITED(estadoHijo) ? WEXITSTATUS(estadoHijo) : -1;
+    log("dvgrab terminó con código " + std::to_string(codigoSalida) + ".");
 
-    tapecap::HdvStats hsFinal;
-    bool hayHsFinal = false;
+    std::string motivo;
+    if (!motivoParada.empty()) motivo = motivoParada;
+    else motivo = (codigoSalida == 0) ? "dvgrab terminó" : "dvgrab terminó con error";
+
+    std::string errorDvgrab;
     {
-        std::lock_guard<std::mutex> lk(sesion.metaMutex);
-        hayHsFinal = sesion.haveHdvStats;
-        if (hayHsFinal) hsFinal = sesion.hdvStats;
+        std::lock_guard<std::mutex> lk(salidaMtx);
+        errorDvgrab = ultimoErrorDvgrab;
+    }
+    if (!errorDvgrab.empty() && codigoSalida != 0)
+        motivo += " — " + errorDvgrab;
+
+    // Localizar el/los archivo(s) que creó dvgrab: <base>-NNN.<ext>
+    std::vector<std::string> fragmentos = listarFragmentos(carpeta + "/maestro", nombreMaestroBase);
+    if (fragmentos.empty())
+    {
+        return fallar("dvgrab no creó ningún archivo de captura (" + motivo + "). " +
+                       (errorDvgrab.empty() ? std::string() : ("dvgrab: " + errorDvgrab)));
     }
 
-    if (bytes == 0)
+    // El formato real se toma del contenido del primer fragmento: dvgrab puede
+    // cambiar DV -> HDV si su consulta AV/C detecta HDV.
     {
-        remove(part.c_str());
-        return fallar(std::string("No se recibieron datos (") + motivo + "). No se creó ningún archivo.");
-    }
-    if (sesion.writeError.load())
-    {
+        unsigned char cab[3] = { 0, 0, 0 };
+        FILE *ft = fopen(fragmentos[0].c_str(), "rb");
+        if (ft)
+        {
+            fread(cab, 1, 3, ft);
+            fclose(ft);
+        }
+        if (cab[0] == 0x1f && cab[1] == 0x07 && cab[2] == 0x00 && formato != FORMATO_DV)
+        {
+            formato = FORMATO_DV;
+            log("Aviso: dvgrab generó un flujo DV; se procesa como DV/Digital8.");
+        }
+        else if (cab[0] == 0x47 && formato != FORMATO_HDV)
+        {
+            formato = FORMATO_HDV;
+            log("Aviso: dvgrab cambió el formato a HDV; se procesa como HDV (.m2t).");
+        }
+        const bool hdvReal = (formato == FORMATO_HDV);
+        const std::string extFinal = hdvReal ? ".m2t" : ".dv";
+        maestro = baseRuta + extFinal;
+        if (existeArchivo(maestro))
+            return fallar("Ya existe el maestro '" + maestro + "'; no se sobrescribe.");
         {
             std::lock_guard<std::mutex> lk(estado_mtx_);
-            estado_.fase = "error"; estado_.capturando = false; estado_.procesando = false;
-            estado_.terminado = true; estado_.con_error = true;
-            estado_.mensaje = "Error de escritura durante la captura. Se conserva el archivo temporal: " + part;
+            estado_.formato = formato;
+            estado_.ruta_maestro = maestro;
         }
-        log("ERROR: fallo de escritura; se conserva " + part);
-        if (errorSalida) *errorSalida = "Error de escritura durante la captura";
-        return false;
     }
 
-    if (rename(part.c_str(), maestro.c_str()) != 0)
-        return fallar("No se pudo renombrar el archivo temporal: " + std::string(strerror(errno)));
+    if (fragmentos.size() == 1)
+    {
+        if (rename(fragmentos[0].c_str(), maestro.c_str()) != 0)
+            return fallar("No se pudo renombrar el archivo de dvgrab: " + std::string(strerror(errno)));
+    }
+    else
+    {
+        // No debería ocurrir con -s 0 -F 0 y sin -autosplit. Si ocurre, se unen
+        // en orden sin modificar ningún byte y se conservan los fragmentos.
+        log("Aviso: dvgrab creó " + std::to_string(fragmentos.size()) +
+            " fragmentos; se unen en un solo maestro y se conservan los originales.");
+        std::string errConcat;
+        if (!concatenarArchivos(fragmentos, maestro, &errConcat))
+            return fallar("No se pudieron unir los fragmentos de dvgrab: " + errConcat);
+    }
 
+    const uint64_t bytes = tamanoArchivo(maestro);
+    const uint64_t perd = dvgrabPerdidos.load();
+    const uint64_t dan = dvgrabDanados.load();
+    LiveDatos liveFinal;
+    {
+        std::lock_guard<std::mutex> lk(liveMtx);
+        liveFinal = live;
+    }
     unsigned long long libreDespues = 0;
-    bool hayLibreDespues = libreEnRuta(carpeta, &libreDespues, nullptr);
-
+    const bool hayLibreDespues = libreEnRuta(carpeta, &libreDespues, nullptr);
     log("Captura terminada: " + humanSize(bytes) + " (" + std::to_string(bytes) + " bytes).");
 
     {
@@ -967,10 +1353,13 @@ bool Motor::ejecutar_captura(const OpcionesMotor &op, std::string *errorSalida)
     dc.fin = fechaIsoLocal();
     dc.motivo_parada = motivo;
     dc.bytes_escritos = bytes;
-    dc.dv_corruptos = dropped;
+    dc.dv_corruptos = 0;
     dc.dv_modo_incorrecto = 0;
-    dc.hdv_cc_errores = useHdv && hayHsFinal ? hsFinal.ccErrors : 0;
-    dc.hdv_paquetes_perdidos = useHdv ? hdvDropped : 0;
+    dc.hdv_cc_errores = useHdv ? liveFinal.ccErrors : 0;
+    dc.hdv_paquetes_perdidos = 0;
+    dc.dvgrab_perdidos = perd;
+    dc.dvgrab_danados = dan;
+    dc.version_dvgrab = version;
     dc.libre_antes = hayLibreAntes ? (uint64_t)libreAntes : 0;
     dc.tiene_libre_antes = hayLibreAntes;
     dc.libre_despues = hayLibreDespues ? (uint64_t)libreDespues : 0;

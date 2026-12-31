@@ -27,6 +27,8 @@ struct InfoDispositivo
     bool soporta_fcp = false;
     unsigned plugs_entrada = 0;
     unsigned plugs_salida = 0;
+    int puerto_firewire = -1;         // índice raw1394 / dvgrab -card (0 = /dev/fw0, 1 = /dev/fw1, ...)
+    std::string ruta_dispositivo;     // Linux: /dev/fwN; macOS: vacío (FireWire integrado)
 
     // Consulta en vivo (abre la cámara brevemente)
     bool info_ok = false;
@@ -94,7 +96,7 @@ struct EstadoMotor
 struct OpcionesMotor
 {
     uint64_t guid = 0;
-    int puerto_firewire = 0;         // Linux: /dev/fwN (0 = primero)
+    int puerto_firewire = -1;        // Linux: -1 = detectar en todos los /dev/fw*; >=0 = forzar tarjeta
     Formato formato = FORMATO_AUTO;
     std::string etiqueta = "Cinta";
     std::string destino;             // carpeta base donde se creará <etiqueta>_<fecha>/

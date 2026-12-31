@@ -35,10 +35,14 @@ incluirse también en el paquete final de la aplicación.
 
 ## 4. Dependencias del sistema en Linux (no se incluyen en el repositorio)
 
-La versión para Linux Mint enlaza dinámicamente con las bibliotecas del sistema:
+La versión para Linux Mint usa herramientas y bibliotecas del sistema, que se
+instalan como paquetes y no se redistribuyen en este repositorio:
 
-- **libraw1394**, **libavc1394** y **libiec61883**: licencia LGPL (se instalan como
-  paquetes del sistema; no se redistribuye su código).
+- **dvgrab** (obligatorio para capturar): se ejecuta como proceso externo, sin
+  modificar su código. Es software libre GPL-2.0 (Dan Dennedy y colaboradores);
+  enlaza a su vez con libraw1394, libiec61883 y libavc1394.
+- **libraw1394** y **libavc1394**: licencia LGPL (detección de cámara y control
+  AV/C en reposo).
 - **GTK 3** (y GLib, GObject, GdkPixbuf, Pango, Cairo): LGPL.
 - **ffmpeg** (opcional, solo vista previa): se usa el binario instalado en el
   sistema; no se incluye en el repositorio.
