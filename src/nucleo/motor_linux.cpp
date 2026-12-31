@@ -1095,6 +1095,13 @@ bool Motor::ejecutar_captura(const OpcionesMotor &op, std::string *errorSalida)
     {
         if (waitpid(pid, &estadoHijo, WNOHANG) == pid) { hijoTerminado = true; break; }
 
+        if (op.duracion_max_s > 0 && motivoParada.empty() &&
+            (nowMono() - inicioMono) >= (double)op.duracion_max_s)
+        {
+            motivoParada = "duración máxima alcanzada";
+            pedir_parar_.store(true);
+        }
+
         if (pedir_parar_.load() && !paradaEnviada)
         {
             paradaEnviada = true;
