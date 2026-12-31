@@ -28,7 +28,7 @@ struct VistaPrevia::Impl
     enum
     {
         kCapacidad = 8 * 1024 * 1024,
-        kBytesFotograma = 640 * 360 * 4
+        kBytesFotograma = VistaPrevia::kAncho * VistaPrevia::kAlto * 4
     };
 
     std::vector<unsigned char> buf;
@@ -147,10 +147,18 @@ bool VistaPrevia::iniciar(const std::string &ruta_ffmpeg, bool hdv,
     args.push_back("pipe:0");
     args.push_back("-an");
     args.push_back("-vf");
-    args.push_back("scale=iw*sar:ih,scale=640:360:force_original_aspect_ratio=decrease,"
-                    "pad=640:360:(ow-iw)/2:(oh-ih)/2,setsar=1");
+    char filtro[256];
+    snprintf(filtro, sizeof(filtro),
+             "scale=iw*sar:ih,scale=%d:%d:force_original_aspect_ratio=decrease,"
+             "pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1",
+             VistaPrevia::kAncho, VistaPrevia::kAlto, VistaPrevia::kAncho, VistaPrevia::kAlto);
+    args.push_back(filtro);
     args.push_back("-pix_fmt");
+#ifdef __APPLE__
     args.push_back("bgra");
+#else
+    args.push_back("rgba");
+#endif
     args.push_back("-f");
     args.push_back("rawvideo");
     args.push_back("pipe:1");

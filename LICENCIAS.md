@@ -33,7 +33,20 @@ incluirse también en el paquete final de la aplicación.
 - Uso en TapePreserve: `src/dvmeta.h` y `src/dvmeta.cpp`, tomados de tapecap,
   que a su vez los portó de iina-dv-timecode. Se conserva la cabecera original.
 
-## 4. Código propio de TapePreserve
+## 4. Dependencias del sistema en Linux (no se incluyen en el repositorio)
+
+La versión para Linux Mint enlaza dinámicamente con las bibliotecas del sistema:
+
+- **libraw1394**, **libavc1394** y **libiec61883**: licencia LGPL (se instalan como
+  paquetes del sistema; no se redistribuye su código).
+- **GTK 3** (y GLib, GObject, GdkPixbuf, Pango, Cairo): LGPL.
+- **ffmpeg** (opcional, solo vista previa): se usa el binario instalado en el
+  sistema; no se incluye en el repositorio.
+
+El paquete `.deb` generado por `make instalador` declara esas dependencias en
+`DEBIAN/control`.
+
+## 5. Código propio de TapePreserve
 
 El código propio de este repositorio (interfaz, indexado, división de escenas,
 informes) pertenece a su autor. Esta licencia no se refiere a los componentes

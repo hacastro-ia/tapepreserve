@@ -7,8 +7,6 @@
 #include <cstdio>
 #include <cstring>
 
-#include <CommonCrypto/CommonDigest.h>
-
 namespace tp {
 namespace {
 
@@ -49,37 +47,6 @@ static std::string prefijoDescripcion(const Escena &e)
 }
 
 } // namespace
-
-bool sha256Archivo(const std::string &ruta, std::string *hex, uint64_t *bytes)
-{
-    FILE *f = fopen(ruta.c_str(), "rb");
-    if (!f) return false;
-    CC_SHA256_CTX ctx;
-    CC_SHA256_Init(&ctx);
-    unsigned char buf[65536];
-    size_t n;
-    uint64_t total = 0;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
-    {
-        CC_SHA256_Update(&ctx, buf, (CC_LONG)n);
-        total += n;
-    }
-    bool ok = !ferror(f);
-    fclose(f);
-    unsigned char d[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256_Final(d, &ctx);
-    static const char *h = "0123456789abcdef";
-    std::string s;
-    s.reserve(64);
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
-    {
-        s += h[d[i] >> 4];
-        s += h[d[i] & 0x0F];
-    }
-    if (hex) *hex = s;
-    if (bytes) *bytes = total;
-    return ok;
-}
 
 std::string generarManifiestoJson(const ResultadoDivision &res, const OpcionesDivision &op)
 {
@@ -141,6 +108,7 @@ std::string generarManifiestoJson(const ResultadoDivision &res, const OpcionesDi
     j += "    \"dv_corruptos\": " + numero(c.dv_corruptos) + ",\n";
     j += "    \"dv_modo_incorrecto\": " + numero(c.dv_modo_incorrecto) + ",\n";
     j += "    \"hdv_cc_errores\": " + numero(c.hdv_cc_errores) + ",\n";
+    j += "    \"hdv_paquetes_perdidos\": " + numero(c.hdv_paquetes_perdidos) + ",\n";
     j += "    \"libre_antes\": " + numero(c.libre_antes) + ",\n";
     j += "    \"tiene_libre_antes\": " + std::string(c.tiene_libre_antes ? "true" : "false") + ",\n";
     j += "    \"libre_despues\": " + numero(c.libre_despues) + ",\n";
@@ -255,6 +223,7 @@ std::string generarInformeTxt(const ResultadoDivision &res, const OpcionesDivisi
     {
         t += "  HDV errores de continuidad (CC): " + numero(m.hdv_cc_errors) + "\n";
         t += "  HDV errores de sincronismo TS:   " + numero(m.ts_sync_errors) + "\n";
+        t += "  HDV paquetes perdidos:          " + numero(c.hdv_paquetes_perdidos) + "\n";
     }
     t += "\n";
 

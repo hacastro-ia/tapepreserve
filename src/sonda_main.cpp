@@ -20,8 +20,7 @@
 
 #include "AVCVideoServices.h"
 #include "dvmeta.h"
-
-#include <CommonCrypto/CommonDigest.h>
+#include "nucleo/sha256.h"
 
 #include <atomic>
 #include <cerrno>
@@ -491,31 +490,14 @@ static bool FreeBytesAtPath(const std::string &path, unsigned long long *freeByt
 
 static bool Sha256File(const char *path, char outHex[65], unsigned long long *outSize = nullptr)
 {
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
-    CC_SHA256_CTX ctx;
-    CC_SHA256_Init(&ctx);
-    unsigned char buf[65536];
-    size_t n;
-    unsigned long long total = 0;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
-    {
-        CC_SHA256_Update(&ctx, buf, (CC_LONG)n);
-        total += n;
-    }
-    bool ok = !ferror(f);
-    fclose(f);
-    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256_Final(digest, &ctx);
-    static const char *hex = "0123456789abcdef";
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
-    {
-        outHex[i * 2]     = hex[digest[i] >> 4];
-        outHex[i * 2 + 1] = hex[digest[i] & 0x0F];
-    }
+    std::string hex;
+    uint64_t bytes = 0;
+    if (!tp::sha256Archivo(path, &hex, &bytes)) return false;
+    if (hex.size() != 64) return false;
+    memcpy(outHex, hex.c_str(), 64);
     outHex[64] = '\0';
-    if (outSize) *outSize = total;
-    return ok;
+    if (outSize) *outSize = (unsigned long long)bytes;
+    return true;
 }
 
 static void FormatMeta(const tapecap::TapeMeta &m, char *dateBuf, size_t dn,

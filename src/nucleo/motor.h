@@ -94,6 +94,7 @@ struct EstadoMotor
 struct OpcionesMotor
 {
     uint64_t guid = 0;
+    int puerto_firewire = 0;         // Linux: /dev/fwN (0 = primero)
     Formato formato = FORMATO_AUTO;
     std::string etiqueta = "Cinta";
     std::string destino;             // carpeta base donde se creará <etiqueta>_<fecha>/

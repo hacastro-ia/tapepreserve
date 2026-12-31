@@ -339,6 +339,8 @@ int main(int argc, char **argv)
     probarDv(base);
     probarDvPal(base);
     probarHdv(base);
+    check(tp::sanitizarEtiqueta("Cinta ñandú 2005 / A") == "Cinta-nandu-2005-A", "sanitizarEtiqueta con acentos y barra");
+    check(tp::formatoPorExtension("x.dv") == tp::FORMATO_DV && tp::formatoPorExtension("x.M2T") == tp::FORMATO_HDV, "formatoPorExtension");
     printf("\n%s (%d fallo(s))\n", fallos == 0 ? "TODO OK" : "HAY FALLOS", fallos);
     return fallos == 0 ? 0 : 1;
 }

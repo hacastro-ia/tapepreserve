@@ -8,7 +8,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#if defined(__linux__)
+#include <sys/statfs.h>
+#else
 #include <sys/mount.h>
+#endif
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -181,7 +185,20 @@ bool libreEnRuta(const std::string &ruta, unsigned long long *libre, std::string
     struct statfs s;
     if (statfs(p.c_str(), &s) != 0) return false;
     *libre = (unsigned long long)s.f_bavail * (unsigned long long)s.f_bsize;
-    if (tipoFs) *tipoFs = s.f_fstypename;
+    if (tipoFs)
+    {
+#ifdef __APPLE__
+        *tipoFs = s.f_fstypename;
+#else
+        const unsigned long t = (unsigned long)s.f_type;
+        if (t == 0x4d44UL)        *tipoFs = "msdos";
+        else if (t == 0xEF53UL)   *tipoFs = "ext";
+        else if (t == 0x58465342UL) *tipoFs = "xfs";
+        else if (t == 0x9123683EUL) *tipoFs = "btrfs";
+        else if (t == 0x01021994UL) *tipoFs = "tmpfs";
+        else                       *tipoFs = "linux";
+#endif
+    }
     return true;
 }
 

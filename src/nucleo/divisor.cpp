@@ -13,39 +13,10 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#include <CommonCrypto/CommonDigest.h>
-
 namespace tp {
 namespace {
 
 static const uint64_t kTS = 188;
-
-// ---------------------------------------------------------------------------
-// SHA-256 incremental
-// ---------------------------------------------------------------------------
-struct Sha256
-{
-    CC_SHA256_CTX ctx;
-    Sha256() { CC_SHA256_Init(&ctx); }
-    void add(const void *p, size_t n)
-    {
-        if (n) CC_SHA256_Update(&ctx, p, (CC_LONG)n);
-    }
-    std::string hex()
-    {
-        unsigned char d[CC_SHA256_DIGEST_LENGTH];
-        CC_SHA256_Final(d, &ctx);
-        static const char *h = "0123456789abcdef";
-        std::string s;
-        s.reserve(64);
-        for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
-        {
-            s += h[d[i] >> 4];
-            s += h[d[i] & 0x0F];
-        }
-        return s;
-    }
-};
 
 // ---------------------------------------------------------------------------
 // Estructuras internas de la división
@@ -975,6 +946,7 @@ bool escribirCapturaTxt(const std::string &carpeta_cinta, const DatosCaptura &c,
     s += "dv_corruptos=" + std::to_string(c.dv_corruptos) + "\n";
     s += "dv_modo_incorrecto=" + std::to_string(c.dv_modo_incorrecto) + "\n";
     s += "hdv_cc_errores=" + std::to_string(c.hdv_cc_errores) + "\n";
+    s += "hdv_paquetes_perdidos=" + std::to_string(c.hdv_paquetes_perdidos) + "\n";
     s += "libre_antes=" + std::to_string(c.libre_antes) + "\n";
     s += "tiene_libre_antes=" + std::string(c.tiene_libre_antes ? "1" : "0") + "\n";
     s += "libre_despues=" + std::to_string(c.libre_despues) + "\n";
@@ -1011,6 +983,7 @@ bool leerCapturaTxt(const std::string &carpeta_cinta, DatosCaptura *captura, Dat
             else if (k == "dv_corruptos") captura->dv_corruptos = strtoull(v.c_str(), nullptr, 10);
             else if (k == "dv_modo_incorrecto") captura->dv_modo_incorrecto = strtoull(v.c_str(), nullptr, 10);
             else if (k == "hdv_cc_errores") captura->hdv_cc_errores = strtoull(v.c_str(), nullptr, 10);
+            else if (k == "hdv_paquetes_perdidos") captura->hdv_paquetes_perdidos = strtoull(v.c_str(), nullptr, 10);
             else if (k == "libre_antes") captura->libre_antes = strtoull(v.c_str(), nullptr, 10);
             else if (k == "tiene_libre_antes") captura->tiene_libre_antes = (v == "1");
             else if (k == "libre_despues") captura->libre_despues = strtoull(v.c_str(), nullptr, 10);

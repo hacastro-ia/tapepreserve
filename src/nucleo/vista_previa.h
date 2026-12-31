@@ -16,8 +16,13 @@ namespace tp {
 class VistaPrevia
 {
 public:
+#if defined(__APPLE__)
     static const int kAncho = 640;
     static const int kAlto  = 360;
+#else
+    static const int kAncho = 560;   // Linux: un poco más pequeño para equipos antiguos
+    static const int kAlto  = 315;
+#endif
 
     VistaPrevia();
     ~VistaPrevia();

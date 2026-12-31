@@ -80,6 +80,7 @@ struct DatosCaptura
     uint64_t dv_corruptos = 0;
     uint64_t dv_modo_incorrecto = 0;
     uint64_t hdv_cc_errores = 0;
+    uint64_t hdv_paquetes_perdidos = 0;   // reportados por libiec61883 en Linux
     uint64_t libre_antes = 0;
     uint64_t libre_despues = 0;
     bool tiene_libre_antes = false;

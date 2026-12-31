@@ -8,10 +8,9 @@
 #include <string>
 
 #include "nucleo/divisor.h"
+#include "nucleo/sha256.h"
 
 namespace tp {
-
-bool sha256Archivo(const std::string &ruta, std::string *hex, uint64_t *bytes = nullptr);
 
 std::string generarManifiestoJson(const ResultadoDivision &res, const OpcionesDivision &op);
 std::string generarInformeTxt(const ResultadoDivision &res, const OpcionesDivision &op);
