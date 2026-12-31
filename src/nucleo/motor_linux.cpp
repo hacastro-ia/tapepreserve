@@ -105,6 +105,14 @@ static std::string limpiarTexto(const std::string &s)
     return s.substr(a, b - a);
 }
 
+// Modo de simulación para pruebas sin hardware (CI / desarrollo):
+// TAPEPRESERVE_SIMULAR=1, TAPEPRESERVE_SIM_FORMATO=dv|hdv y TAPEPRESERVE_DVGRAB=<fake>.
+static bool simulacionActiva()
+{
+    const char *s = getenv("TAPEPRESERVE_SIMULAR");
+    return s && *s && strcmp(s, "0") != 0;
+}
+
 // ---------------------------------------------------------------------------
 // Puertos FireWire: lista todos los /dev/fwN que reporta libraw1394
 // ---------------------------------------------------------------------------
@@ -174,6 +182,19 @@ static std::vector<NodoFW> enumerarNodosEnPuerto(int puerto, const std::string &
 static std::vector<NodoFW> enumerarTodosLosNodos(int puertoFiltro)
 {
     std::vector<NodoFW> todos;
+    if (simulacionActiva())
+    {
+        NodoFW n;
+        n.puerto = 0;
+        n.rutaPuerto = "/dev/fw0";
+        n.nodo = 0;
+        n.guid = 0x0000000000000001ULL;
+        n.nombre = "Cámara simulada (TapePreserve)";
+        n.fabricante = "Simulación";
+        n.tiene_vcr = true;
+        todos.push_back(n);
+        return todos;
+    }
     const std::vector<std::pair<int, std::string>> puertos = listarPuertosFireWire();
     for (size_t i = 0; i < puertos.size(); i++)
     {
@@ -209,6 +230,12 @@ static int elegirNodo(const std::vector<NodoFW> &nodos, uint64_t guid)
 static bool detectarHdv(raw1394handle_t h, nodeid_t nodo, bool *consultado)
 {
     if (consultado) *consultado = false;
+    if (simulacionActiva())
+    {
+        if (consultado) *consultado = true;
+        const char *f = getenv("TAPEPRESERVE_SIM_FORMATO");
+        return f && strcmp(f, "hdv") == 0;
+    }
     if (!h) return false;
     uint32_t cmd = kStatVcr | AVC1394_VCR_COMMAND_OUTPUT_SIGNAL_MODE | 0xFF;
     quadlet_t resp = avc1394_transaction(h, nodo, cmd, 2);
@@ -254,6 +281,7 @@ static bool enviarPausa(raw1394handle_t h, nodeid_t nodo, std::string *detalle)
 
 static std::string leerEstadoTransporte(raw1394handle_t h, nodeid_t nodo)
 {
+    if (simulacionActiva()) return "Detenida";
     if (!h) return "no reportado";
     quadlet_t resp = avc1394_vcr_status(h, nodo);
     if (resp == (quadlet_t)-1 || resp == 0) return "no reportado";
@@ -432,9 +460,24 @@ static void hiloLecturaArchivo(const std::string &carpetaMaestro, const std::str
             if (frameSize == 0 && pendiente.size() >= 4)
             {
                 if (pendiente[0] == 0x1f && pendiente[1] == 0x07 && pendiente[2] == 0x00)
-                    frameSize = (pendiente[3] & 0x80) ? 144000 : 120000;
+                {
+                    // Tamaño según el bit DSF, verificado con la cabecera del siguiente fotograma.
+                    const size_t cand = (pendiente[3] & 0x80) ? 144000 : 120000;
+                    const size_t alt  = (cand == 120000) ? 144000 : 120000;
+                    auto cabeceraValida = [&](size_t off) -> bool
+                    {
+                        return pendiente.size() >= off + 3 &&
+                               pendiente[off] == 0x1f && pendiente[off + 1] == 0x07 && pendiente[off + 2] == 0x00;
+                    };
+                    if (pendiente.size() >= cand + 3)
+                        frameSize = cabeceraValida(cand) ? cand : (cabeceraValida(alt) ? alt : cand);
+                    else if (cabeceraValida(alt))
+                        frameSize = alt;
+                }
                 else if (pendiente.size() >= 144000)
+                {
                     frameSize = 120000;
+                }
             }
             if (frameSize > 0)
             {
@@ -668,6 +711,17 @@ bool Motor::consultar_dispositivo(uint64_t guid, InfoDispositivo *out, std::stri
     out->timecode = "--:--:--:--";
     out->detalle.clear();
 
+    if (simulacionActiva())
+    {
+        bool consultado = false;
+        const bool esHdv = detectarHdv(nullptr, 0, &consultado);
+        out->formato_actual = consultado ? (esHdv ? FORMATO_HDV : FORMATO_DV) : FORMATO_AUTO;
+        out->estado_transporte = "Detenida";
+        out->timecode = "00:00:00:00";
+        out->info_ok = true;
+        return true;
+    }
+
     raw1394handle_t h = raw1394_new_handle_on_port(nodo.puerto);
     if (!h)
     {
@@ -699,6 +753,8 @@ bool Motor::comando_transporte(const std::string &comando, uint64_t guid, std::s
     std::string cmd = comando;
     for (size_t i = 0; i < cmd.size(); i++)
         if (cmd[i] >= 'A' && cmd[i] <= 'Z') cmd[i] = (char)(cmd[i] - 'A' + 'a');
+
+    if (simulacionActiva()) return true;
 
     std::vector<NodoFW> nodos = enumerarTodosLosNodos(-1);
     const int idx = elegirNodo(nodos, guid);
@@ -831,13 +887,20 @@ bool Motor::ejecutar_captura(const OpcionesMotor &op, std::string *errorSalida)
     Formato formato = op.formato;
     if (formato == FORMATO_AUTO)
     {
-        raw1394handle_t h = raw1394_new_handle_on_port(nodo.puerto);
         bool consultado = false;
         bool esHdv = false;
-        if (h)
+        if (simulacionActiva())
         {
-            esHdv = detectarHdv(h, (nodeid_t)nodo.nodo, &consultado);
-            raw1394_destroy_handle(h);
+            esHdv = detectarHdv(nullptr, 0, &consultado);
+        }
+        else
+        {
+            raw1394handle_t h = raw1394_new_handle_on_port(nodo.puerto);
+            if (h)
+            {
+                esHdv = detectarHdv(h, (nodeid_t)nodo.nodo, &consultado);
+                raw1394_destroy_handle(h);
+            }
         }
         if (consultado)
         {
