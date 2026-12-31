@@ -198,6 +198,13 @@ La ventana mantiene el diseño de macOS:
 
 Flujo:
 
+> La vista previa y los datos en vivo de la tira LCD (timecode, fecha/hora de
+> grabación, duración, tamaño, errores) aparecen **al empezar la captura** con
+> `● CAPTURAR CINTA`. Los botones de transporte en reposo mueven la cinta, pero
+> no inician la captura ni la vista previa. La vista previa tampoco se muestra si
+> `ffmpeg` no está instalado.
+
+
 1. Conecta la cámara al FireWire, enciéndela en **VTR/PLAY** con una cinta
    grabada.
 2. Elige la etiqueta, la carpeta de destino y el formato (`Automático` o manual).
@@ -211,7 +218,7 @@ Flujo:
 La aplicación ejecuta, sin pasar por un shell:
 
 ```text
-dvgrab -interactive -card <puerto> -guid <guid> -format raw|hdv -s 0 -F 0 <ruta_base>
+dvgrab -interactive -card <puerto> -guid <guid> -format raw|hdv -s 0 -F 0 <ruta_base>-
 ```
 
 - `-card <puerto>`: índice de tarjeta raw1394 que corresponde a `/dev/fwN`.
@@ -499,7 +506,7 @@ Flujo:
 La aplicación ejecuta, sin pasar por un shell:
 
 ```text
-dvgrab -interactive -card <puerto> -guid <guid> -format raw|hdv -s 0 -F 0 <ruta_base>
+dvgrab -interactive -card <puerto> -guid <guid> -format raw|hdv -s 0 -F 0 <ruta_base>-
 ```
 
 - `-card <puerto>`: índice de tarjeta raw1394 que corresponde a `/dev/fwN`.
@@ -769,7 +776,7 @@ Flujo:
 La aplicación ejecuta, sin pasar por un shell:
 
 ```text
-dvgrab -interactive -card <puerto> -guid <guid> -format raw|hdv -s 0 -F 0 <ruta_base>
+dvgrab -interactive -card <puerto> -guid <guid> -format raw|hdv -s 0 -F 0 <ruta_base>-
 ```
 
 - `-card <puerto>`: índice de tarjeta raw1394 que corresponde a `/dev/fwN`.
